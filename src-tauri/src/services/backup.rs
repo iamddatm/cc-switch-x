@@ -21,6 +21,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+use tauri::Emitter;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -1302,15 +1303,31 @@ pub fn spawn_change_worker(app: tauri::AppHandle) {
                 // 2. 再探测云端：变了才下载并恢复，成功恢复才发事件。
                 if now >= next_download {
                     match crate::services::cloud_backup::auto_download_if_needed(&state) {
-                        Ok(Some(report)) => emit_auto_synced(
-                            &app,
-                            serde_json::json!({
-                                "kind": "download",
-                                "restoredFiles": report.restored_files,
-                                "removedFiles": report.removed_files,
-                                "safetyBackup": report.safety_backup,
-                            }),
-                        ),
+                        Ok(Some(restored)) => {
+                            emit_auto_synced(
+                                &app,
+                                serde_json::json!({
+                                    "kind": "download",
+                                    "restoredFiles": restored.restored_files,
+                                    "removedFiles": restored.removed_files,
+                                    "safetyBackup": restored.safety_backup,
+                                }),
+                            );
+                            // 下载带回云端的启用矩阵：按它补齐本机缺失落点。
+                            if let Ok(mut index) = state.index.lock() {
+                                match crate::services::reconcile::reconcile_and_store(
+                                    &state, &mut index,
+                                ) {
+                                    Ok(report) if report.has_work() => {
+                                        let _ = app.emit("reconcile-finished", report);
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        eprintln!("自动下载后的跨机同步对账失败：{error}")
+                                    }
+                                }
+                            }
+                        }
                         Ok(None) => {}
                         Err(error) => eprintln!("自动下载云备份失败：{error}"),
                     }

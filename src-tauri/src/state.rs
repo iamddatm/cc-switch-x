@@ -2,6 +2,7 @@ use crate::error::AppError;
 use crate::index::Index;
 use crate::net::ProxyConfig;
 use crate::services::git_sync::GitEvent;
+use crate::services::reconcile::ReconcileReport;
 use crate::services::settings::proxy_secret_ref;
 use crate::settings::AppSettings;
 use crate::store::secrets::{secrets_path, Secrets};
@@ -34,6 +35,8 @@ pub struct AppState {
     cloud_connection_epoch: AtomicU64,
     git_tx: Sender<GitEvent>,
     git_rx: Mutex<Option<Receiver<GitEvent>>>,
+    /// 最近一次跨机同步对账的结果；前端启动时查询，事件到达时刷新。
+    reconcile: Mutex<Option<ReconcileReport>>,
 }
 
 /// 持有期间占用 Skill 任务槽；Drop 时释放，panic 也不会留下永久锁。
@@ -130,6 +133,17 @@ impl AppState {
     pub fn bump_cloud_connection_epoch(&self) -> u64 {
         self.cloud_connection_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
+
+    /// 记下最近一次同步对账的结果；读取失败（锁被 panic 污染）时静默忽略。
+    pub fn record_reconcile(&self, report: ReconcileReport) {
+        if let Ok(mut slot) = self.reconcile.lock() {
+            *slot = Some(report);
+        }
+    }
+
+    pub fn last_reconcile(&self) -> Option<ReconcileReport> {
+        self.reconcile.lock().ok().and_then(|slot| slot.clone())
+    }
 }
 
 impl AppState {
@@ -161,6 +175,7 @@ impl AppState {
             cloud_connection_epoch: AtomicU64::new(0),
             git_tx,
             git_rx: Mutex::new(Some(git_rx)),
+            reconcile: Mutex::new(None),
         })
     }
 }

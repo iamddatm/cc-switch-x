@@ -69,6 +69,8 @@ import type {
   SessionSummary,
   Theme,
   DiscardReport,
+  ReconcileReport,
+  UnmanagedCommandReport,
   UnmanagedImportInput,
   UnmanagedImportReport,
   UnmanagedSkillReport,
@@ -284,6 +286,13 @@ export const api = {
     invoke<string>("set_command_enabled", { id, agentId, enabled }),
   scanCommands: (agentId: string) =>
     invoke<ScanReport>("scan_commands", { agentId }),
+  /** 只读发现 agent 命令目录里、真源还没有的命令；确认后才走 `importUnmanagedCommands`。 */
+  scanUnmanagedCommands: () => invoke<UnmanagedCommandReport>("scan_unmanaged_commands"),
+  /** 把确认过的未纳管命令收进真源；只写新条目，已有同名的一律跳过。 */
+  importUnmanagedCommands: (ids: string[]) =>
+    invoke<ScanReport>("import_unmanaged_commands", { ids }),
+  /** 最近一次跨机同步对账的结果；还没跑过时为 null。 */
+  getReconcileReport: () => invoke<ReconcileReport | null>("get_reconcile_report"),
   setHookEnabled: (id: string, agentId: string, enabled: boolean) =>
     invoke<ApplyReport>("set_hook_enabled", { id, agentId, enabled }),
   /** 该 agent 的 hook 文件里不是本工具写的条目数 */

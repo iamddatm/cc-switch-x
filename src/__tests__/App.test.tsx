@@ -26,6 +26,7 @@ vi.mock("../lib/api", () => ({
     rescanDrift: vi.fn().mockResolvedValue([]),
     verifySkillDeployments: vi.fn().mockResolvedValue([]),
     getAutostart: vi.fn().mockResolvedValue(false),
+    getReconcileReport: vi.fn().mockResolvedValue(null),
   },
 }));
 
@@ -97,4 +98,27 @@ test("一致时隐藏状态条，重扫入口在设置面板", async () => {
     screen.getByText("发现 1 处与真源不一致，请到对应面板逐条处置。"),
   ).toBeInTheDocument();
   expect(api.rescanDrift).toHaveBeenCalledTimes(1);
+});
+
+test("跨机同步对账有结果时提示，并可以关闭", async () => {
+  vi.mocked(api.getReconcileReport).mockResolvedValue({
+    deployed: [
+      {
+        agentId: "claude",
+        assetType: "command",
+        assetId: "review-fix",
+        path: "C:/x/.claude/commands/review-fix.md",
+      },
+    ],
+    blocked: [],
+    skipped: [],
+    failed: [],
+    checkedAt: 1,
+  });
+
+  render(<App />);
+
+  expect(await screen.findByText(/已按同步的启用状态补齐 1 项/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "知道了" }));
+  expect(screen.queryByText(/已按同步的启用状态补齐/)).not.toBeInTheDocument();
 });

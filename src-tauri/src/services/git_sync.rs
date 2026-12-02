@@ -21,7 +21,7 @@ use std::process::Output;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 const STATE_FILE: &str = "state/git.json";
 const PULL_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -815,7 +815,18 @@ fn run_auto_pull(app: &AppHandle) {
         return;
     };
     match pull(&state.store, &mut index, &git, retain as usize) {
-        Ok(PullOutcome::Conflict { .. }) | Ok(_) => {}
+        // 冲突时工作区是半拉状态，先不按可能不完整的矩阵动落点。
+        Ok(PullOutcome::Conflict { .. }) => {}
+        Ok(_) => {
+            // 拉取可能带回新的启用矩阵：按它在本地补齐缺失落点。
+            match crate::services::reconcile::reconcile_and_store(&state, &mut index) {
+                Ok(report) if report.has_work() => {
+                    let _ = app.emit("reconcile-finished", report);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("拉取后的跨机同步对账失败：{error}"),
+            }
+        }
         Err(error) => record_error(&state.store, error.to_string()),
     }
 }

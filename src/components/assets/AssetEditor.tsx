@@ -28,6 +28,7 @@ export function AssetSourceList({
   onNewIdChange,
   onCreate,
   scan,
+  notice,
 }: {
   title: string;
   items: AssetSummary[];
@@ -40,11 +41,14 @@ export function AssetSourceList({
   onNewIdChange: (value: string) => void;
   onCreate: () => void;
   scan?: SourceScanState;
+  /** 列表上方的处置提示（目前给命令的「未纳管发现」用）。 */
+  notice?: ReactNode;
 }) {
   return (
     <section>
       <h2 className="mb-3 text-page text-fg-1">{title}</h2>
       {listError && <p className="text-caption text-danger-text">{listError}</p>}
+      {notice && <div className="mb-3">{notice}</div>}
       <ul className="space-y-0.5">
         {items.map((item) => (
           <li key={item.id}>

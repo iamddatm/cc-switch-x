@@ -3,6 +3,7 @@ import { FolderPlus, Sparkles } from "lucide-react";
 import type { Pane, ProjectScope, Theme } from "../../types";
 import { api } from "../../lib/api";
 import { useProjects } from "../../hooks/useProjects";
+import { useReconcile } from "../../hooks/useReconcile";
 import { readStoredTheme, useTheme } from "../../hooks/useTheme";
 import { useUpdate } from "../../hooks/useUpdate";
 import { Button } from "../ui/Button";
@@ -82,6 +83,10 @@ export function AppShell() {
   }, []);
   useTheme(theme);
   const update = useUpdate();
+  const reconcile = useReconcile();
+  const reconcilePending = reconcile.report
+    ? reconcile.report.blocked.length + reconcile.report.failed.length
+    : 0;
 
   const relocate = async (id: string) => {
     const added = await projects.add();
@@ -133,6 +138,26 @@ export function AppShell() {
           {projects.error && (
             <div className="px-6 pt-3">
               <Notice tone="danger">项目注册表操作失败：{projects.error}</Notice>
+            </div>
+          )}
+          {reconcile.visible && reconcile.report && (
+            <div className="px-6 pt-3">
+              <Notice tone="info">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    跨机同步对账：
+                    {reconcile.report.deployed.length > 0 &&
+                      `已按同步的启用状态补齐 ${reconcile.report.deployed.length} 项`}
+                    {reconcile.report.deployed.length > 0 && reconcilePending > 0 && "；"}
+                    {reconcilePending > 0 &&
+                      `${reconcilePending} 项未自动处理（落点已有内容或写入失败）`}
+                    。
+                  </span>
+                  <Button size="sm" variant="ghost" onClick={reconcile.dismiss}>
+                    知道了
+                  </Button>
+                </div>
+              </Notice>
             </div>
           )}
           <DriftStatusBar />

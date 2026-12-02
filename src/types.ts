@@ -514,6 +514,51 @@ export interface ScanReport {
   skipped: SkippedFile[];
 }
 
+/** agent 命令目录里发现、但真源里还没有的命令（只读发现，确认后才写）。 */
+export interface FoundCommand {
+  /** 导入后会变成的真源 ID。 */
+  id: string;
+  /** 磁盘上的文件名。 */
+  file: string;
+  /** 先被发现的那份的路径，导入内容以它为准。 */
+  path: string;
+  /** 在哪些 agent 的命令目录里看到了它。 */
+  foundIn: string[];
+}
+
+export interface UnmanagedCommandReport {
+  commands: FoundCommand[];
+  /** 读不了或导不进的文件，逐条点名。 */
+  skipped: SkippedFile[];
+}
+
+/** 跨机同步对账补写成功的一条落盘。 */
+export interface ReconcileItem {
+  agentId: string;
+  assetType: AssetType;
+  assetId: string;
+  path: string;
+}
+
+/** 对账没有自动处理的一条，附原因。 */
+export interface ReconcileNote {
+  agentId: string;
+  assetType: AssetType;
+  assetId: string;
+  reason: string;
+}
+
+/** 同步只搬真源与启用矩阵；对账按矩阵把本机缺失的落点补齐。 */
+export interface ReconcileReport {
+  deployed: ReconcileItem[];
+  /** 落点已有内容（或外来内容），只报告不覆盖。 */
+  blocked: ReconcileNote[];
+  /** agent 未检测、落点未实测或真源已删除。 */
+  skipped: ReconcileNote[];
+  failed: ReconcileNote[];
+  checkedAt: number;
+}
+
 /** 该工具的 hooks 要用户自己打开功能开关；我们只报告，不代改。 */
 export interface HooksNeedUserAction {
   file: string;

@@ -7,7 +7,18 @@ use crate::services::git_sync::{
 use crate::services::settings as settings_service;
 use crate::settings::{self as settings_file, AppSettings, GitBackupSettings};
 use crate::state::AppState;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// 同步/恢复带回新的启用矩阵后，在本地补齐缺失落点。调用方已持有 index 锁。
+fn reconcile_after_sync(app: &AppHandle, state: &AppState, index: &mut crate::index::Index) {
+    match crate::services::reconcile::reconcile_and_store(state, index) {
+        Ok(report) if report.has_work() => {
+            let _ = app.emit("reconcile-finished", report);
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("同步后的跨机同步对账失败：{error}"),
+    }
+}
 
 fn git_settings(state: &AppState) -> Result<GitBackupSettings, AppError> {
     let settings = state
@@ -239,7 +250,10 @@ pub async fn git_pull_now(app: AppHandle) -> Result<PullOutcome, AppError> {
             .lock()
             .map_err(|_| AppError::InvalidInput("index 锁失败".into()))?;
         match git_sync::pull(&state.store, &mut index, &git, retain) {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                reconcile_after_sync(&app, &state, &mut index);
+                Ok(outcome)
+            }
             Err(error) => {
                 git_sync::record_error(&state.store, error.to_string());
                 Err(error)
@@ -325,7 +339,10 @@ pub async fn git_restore_commit(
             .lock()
             .map_err(|_| AppError::InvalidInput("index 锁失败".into()))?;
         match git_sync::restore_commit(&state.store, &mut index, &hash, retain) {
-            Ok(report) => Ok(report),
+            Ok(report) => {
+                reconcile_after_sync(&app, &state, &mut index);
+                Ok(report)
+            }
             Err(error) => {
                 git_sync::record_error(&state.store, error.to_string());
                 Err(error)

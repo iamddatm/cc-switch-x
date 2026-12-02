@@ -49,7 +49,7 @@ pub fn run() {
         // 启动后先扫一遍落盘（spec 5.4 的触发时机之一）。扫描失败不拦启动：
         // 把原因打到标准错误，面板上的「重新检查」还能手动触发。
         .setup(|app| {
-            use tauri::Manager;
+            use tauri::{Emitter, Manager};
             tray::setup(app)?;
             // 登录项现在会带 --autostart；旧版本写入的没有，启动时补写一次。
             tauri::async_runtime::spawn_blocking(|| {
@@ -89,6 +89,21 @@ pub fn run() {
                 Ok(_) => {}
                 Err(error) => eprintln!("启动时的漂移检查失败：{error}"),
             }
+            // 同步只搬真源与启用矩阵；这里按矩阵把本机缺失的落点补齐，
+            // 让「A 机勾选过」在 B 机落地。失败只提示，不拦启动。
+            match services::reconcile::reconcile_and_store(&app_state, &mut index) {
+                Ok(report) => {
+                    if report.has_work() {
+                        eprintln!(
+                            "跨机同步对账：补齐 {} 项，待处理 {} 项",
+                            report.deployed.len(),
+                            report.blocked.len() + report.failed.len()
+                        );
+                        let _ = app.emit("reconcile-finished", report);
+                    }
+                }
+                Err(error) => eprintln!("启动时的跨机同步对账失败：{error}"),
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -124,6 +139,8 @@ pub fn run() {
             commands::cloud::set_cloud_settings,
             commands::cloud::test_cloud_connection,
             commands::commands::scan_commands,
+            commands::commands::scan_unmanaged_commands,
+            commands::commands::import_unmanaged_commands,
             commands::commands::set_command_enabled,
             commands::drift::list_drifts,
             commands::drift::rescan_drift,
@@ -135,6 +152,7 @@ pub fn run() {
             commands::pi::list_pi_prompt_templates,
             commands::pi::read_pi_prompt_file,
             commands::pi::replace_pi_prompt_file,
+            commands::reconcile::get_reconcile_report,
             commands::pi::save_pi_prompt_template,
             commands::hooks::set_hook_enabled,
             commands::git::get_git_status,

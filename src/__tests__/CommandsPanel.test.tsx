@@ -13,6 +13,8 @@ vi.mock("../lib/api", () => ({
     listAgents: vi.fn(),
     setCommandEnabled: vi.fn(),
     scanCommands: vi.fn(),
+    scanUnmanagedCommands: vi.fn(),
+    importUnmanagedCommands: vi.fn(),
     listDrifts: vi.fn(),
     rescanDrift: vi.fn(),
     verifySkillDeployments: vi.fn().mockResolvedValue([]),
@@ -39,6 +41,13 @@ beforeEach(() => {
   vi.mocked(api.listDrifts).mockResolvedValue([]);
   vi.mocked(api.rescanDrift).mockResolvedValue([]);
   vi.mocked(api.setCommandEnabled).mockResolvedValue("written");
+  vi.mocked(api.scanUnmanagedCommands).mockResolvedValue({ commands: [], skipped: [] });
+  vi.mocked(api.importUnmanagedCommands).mockResolvedValue({
+    imported: 0,
+    updated: 0,
+    unchanged: 0,
+    skipped: [],
+  });
 });
 
 afterEach(cleanup);
@@ -87,4 +96,53 @@ test("scanning asks the supported agent for its commands directory", async () =>
   await waitFor(() => expect(api.scanCommands).toHaveBeenCalledTimes(1));
   expect(api.scanCommands).toHaveBeenCalledWith("claude");
   await screen.findByText(/新增 1/);
+});
+
+test("entering the panel discovers unmanaged commands without importing them", async () => {
+  vi.mocked(api.scanUnmanagedCommands).mockResolvedValue({
+    commands: [
+      {
+        id: "deploy",
+        file: "deploy.md",
+        path: "C:/home/.claude/commands/deploy.md",
+        foundIn: ["claude"],
+      },
+    ],
+    skipped: [],
+  });
+
+  render(<CommandsPanel />);
+
+  await screen.findByText(/发现 1 个命令在 agent 目录里/);
+  expect(api.scanUnmanagedCommands).toHaveBeenCalledTimes(1);
+  expect(api.importUnmanagedCommands).not.toHaveBeenCalled();
+});
+
+test("importing the unmanaged commands only happens after the user confirms", async () => {
+  vi.mocked(api.scanUnmanagedCommands)
+    .mockResolvedValueOnce({
+      commands: [
+        {
+          id: "deploy",
+          file: "deploy.md",
+          path: "C:/home/.claude/commands/deploy.md",
+          foundIn: ["claude"],
+        },
+      ],
+      skipped: [],
+    })
+    .mockResolvedValue({ commands: [], skipped: [] });
+  vi.mocked(api.importUnmanagedCommands).mockResolvedValue({
+    imported: 1,
+    updated: 0,
+    unchanged: 0,
+    skipped: [],
+  });
+
+  render(<CommandsPanel />);
+  fireEvent.click(await screen.findByRole("button", { name: "导入" }));
+
+  await waitFor(() => expect(api.importUnmanagedCommands).toHaveBeenCalledWith(["deploy"]));
+  await screen.findByText("已导入 1 个命令。");
+  await waitFor(() => expect(api.scanUnmanagedCommands).toHaveBeenCalledTimes(2));
 });

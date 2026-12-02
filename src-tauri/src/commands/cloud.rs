@@ -119,7 +119,18 @@ pub async fn cloud_restore_latest(app: AppHandle) -> Result<CloudRestoreReport, 
                 eprintln!("发送云备份恢复进度失败：{error}");
             }
         };
-        cloud_backup::restore_latest(&state, Some(&progress))
+        let report = cloud_backup::restore_latest(&state, Some(&progress))?;
+        // 恢复把云端的启用矩阵带了过来：按它补齐本机缺失落点。
+        if let Ok(mut index) = state.index.lock() {
+            match crate::services::reconcile::reconcile_and_store(&state, &mut index) {
+                Ok(report) if report.has_work() => {
+                    let _ = app.emit("reconcile-finished", report);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("云恢复后的跨机同步对账失败：{error}"),
+            }
+        }
+        Ok(report)
     })
     .await
 }

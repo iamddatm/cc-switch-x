@@ -4,7 +4,7 @@
 //! 而且必须**幂等**——刚 deploy 完再扫一遍应当什么都不变，否则会造出假 diff。
 
 use crate::adapters::{commands, rules, subagents};
-use crate::domain::agent::AgentDescriptor;
+use crate::domain::agent::{builtin_agents, AgentDescriptor};
 use crate::domain::rule::{parse_rule, render_canonical as render_rule_canonical};
 use crate::domain::subagent::{parse_subagent, render_canonical as render_subagent_canonical};
 use crate::domain::{AssetKind, AssetType, DomainError};
@@ -12,8 +12,10 @@ use crate::error::AppError;
 use crate::import::slug;
 use crate::index::Index;
 use crate::services::assets::AssetService;
+use crate::services::skill_local_scan::display_path;
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// 一次扫描的结果。`unchanged` 单独计数：幂等要能被断言，混进 skipped 就看不出来了。
@@ -388,6 +390,203 @@ pub fn commands(
     scan_assets(&CommandAsset, store, index, agent, home, base_override)
 }
 
+/// 在 agent 命令目录里发现、但真源里还没有的命令。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundCommand {
+    /// 会变成的真源 ID（文件名去扩展名后 slug 化）。
+    pub id: String,
+    /// 磁盘上的文件名，导入冲突时要能对回是哪一个。
+    pub file: String,
+    /// 先被发现的那份的路径；同名多份时导入以它为准。
+    pub path: String,
+    /// 在哪些 agent 的命令目录里看到了它。
+    pub found_in: Vec<String>,
+}
+
+/// 未纳管命令的只读发现结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnmanagedCommandReport {
+    pub commands: Vec<FoundCommand>,
+    /// 读不了或导不进的文件，逐条点名，不静默丢（与扫描的 `skipped` 同一纪律）。
+    pub skipped: Vec<SkippedFile>,
+}
+
+/// 只读遍历各 agent 的命令目录，列出真源里还没有的命令。
+///
+/// 与 [`commands`] 的区别：这里不写字节、不碰索引，结果只用来提示用户确认；
+/// 同名但真源已有的不列（那是更新/冲突，不归「新命令」提示管）。
+pub fn unmanaged_commands(store: &Store, home: &Path) -> Result<UnmanagedCommandReport, AppError> {
+    let managed: HashSet<String> = store.list_ids(AssetType::Command)?.into_iter().collect();
+    let mut report = UnmanagedCommandReport::default();
+    let mut found: BTreeMap<String, FoundCommand> = BTreeMap::new();
+
+    for descriptor in builtin_agents() {
+        if !descriptor.supported(AssetKind::Command) {
+            continue;
+        }
+        let base = crate::services::agents::load_state(store, &descriptor.id)?.base_override;
+        let directory = commands::commands_dir(&descriptor, home, base.as_deref())?;
+        if !directory.is_dir() {
+            continue;
+        }
+        let mut files = match std::fs::read_dir(&directory) {
+            Ok(read) => read
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                report.skipped.push(SkippedFile {
+                    file: display_path(&directory),
+                    reason: format!("读不了目录：{error}"),
+                });
+                continue;
+            }
+        };
+        files.sort();
+
+        let mut seen_in_agent: Vec<String> = Vec::new();
+        for path in files {
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !file_name.ends_with(".md") {
+                report.skipped.push(SkippedFile {
+                    file: file_name,
+                    reason: "不是 .md 文件".into(),
+                });
+                continue;
+            }
+            let stem = file_name.trim_end_matches(".md");
+            let Some(id) = slug(stem) else {
+                report.skipped.push(SkippedFile {
+                    file: file_name,
+                    reason: "文件名推导不出合法 ID".into(),
+                });
+                continue;
+            };
+            if managed.contains(&id) {
+                continue;
+            }
+            if seen_in_agent.iter().any(|existing| existing == &id) {
+                report.skipped.push(SkippedFile {
+                    file: file_name,
+                    reason: format!("与同目录里的另一份命令撞名（ID {id}）"),
+                });
+                continue;
+            }
+            seen_in_agent.push(id.clone());
+            // 读得出来才值得提示：扫描阶段就点名，免得用户确认导入后才失败。
+            if let Err(error) = read_if_utf8(&path, CommandAsset::LABEL) {
+                report.skipped.push(SkippedFile {
+                    file: file_name,
+                    reason: error.to_string(),
+                });
+                continue;
+            }
+            match found.get_mut(&id) {
+                Some(entry) => {
+                    if !entry.found_in.contains(&descriptor.id) {
+                        entry.found_in.push(descriptor.id.clone());
+                    }
+                }
+                None => {
+                    found.insert(
+                        id.clone(),
+                        FoundCommand {
+                            id,
+                            file: file_name,
+                            path: display_path(&path),
+                            found_in: vec![descriptor.id.clone()],
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    report.commands = found.into_values().collect();
+    Ok(report)
+}
+
+/// 把选中的未纳管命令收进真源。
+///
+/// 只写新条目：真源里已有同名 ID 的一律跳过（扫描不替用户裁决覆盖），
+/// 同名多份只取先发现的那份。写盘走 `AssetService` 同一条流水线。
+pub fn import_unmanaged_commands(
+    store: &Store,
+    index: &mut Index,
+    home: &Path,
+    ids: &[String],
+) -> Result<ScanReport, AppError> {
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut report = ScanReport::default();
+    if wanted.is_empty() {
+        return Ok(report);
+    }
+    let managed: HashSet<String> = store.list_ids(AssetType::Command)?.into_iter().collect();
+    let mut written: HashSet<String> = HashSet::new();
+
+    for descriptor in builtin_agents() {
+        if !descriptor.supported(AssetKind::Command) {
+            continue;
+        }
+        let base = crate::services::agents::load_state(store, &descriptor.id)?.base_override;
+        let directory = commands::commands_dir(&descriptor, home, base.as_deref())?;
+        if !directory.is_dir() {
+            continue;
+        }
+        let mut files = std::fs::read_dir(&directory)?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect::<Vec<_>>();
+        files.sort();
+
+        for path in files {
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !file_name.ends_with(".md") {
+                continue;
+            }
+            let Some(id) = slug(file_name.trim_end_matches(".md")) else {
+                continue;
+            };
+            if !wanted.contains(id.as_str()) || written.contains(&id) {
+                continue;
+            }
+            if managed.contains(&id) {
+                report.skipped.push(SkippedFile {
+                    file: file_name,
+                    reason: "真源里已有同名命令，未覆盖".into(),
+                });
+                written.insert(id);
+                continue;
+            }
+            let text = match read_if_utf8(&path, CommandAsset::LABEL) {
+                Ok(text) => text,
+                Err(error) => {
+                    report.skipped.push(SkippedFile {
+                        file: file_name,
+                        reason: error.to_string(),
+                    });
+                    written.insert(id);
+                    continue;
+                }
+            };
+            AssetService::write(store, index, AssetType::Command, &id, &text)?;
+            written.insert(id);
+            report.imported += 1;
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,6 +908,160 @@ mod command_tests {
             (report.imported, report.updated, report.unchanged),
             (0, 0, 1),
             "{report:?}"
+        );
+    }
+
+    fn unmanaged(fx: &Fixture) -> UnmanagedCommandReport {
+        unmanaged_commands(&fx.store, &fx.home).unwrap()
+    }
+
+    #[test]
+    fn unmanaged_scan_finds_new_commands_without_writing_anything() {
+        let fx = fixture();
+        let text = "---\ndescription: 审查\n---\n\n正文\n";
+        std::fs::write(fx.commands_dir().join("review.md"), text).unwrap();
+
+        let report = unmanaged(&fx);
+        assert_eq!(report.commands.len(), 1, "{report:?}");
+        let found = &report.commands[0];
+        assert_eq!(found.id, "review");
+        assert_eq!(found.file, "review.md");
+        assert_eq!(found.found_in, vec!["claude".to_string()]);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        // 只读：真源与索引必须一个字节都不多。
+        assert!(
+            fx.store.list_ids(AssetType::Command).unwrap().is_empty(),
+            "发现阶段不能写真源"
+        );
+        assert!(
+            fx.index.list(Some(AssetType::Command)).unwrap().is_empty(),
+            "发现阶段不能写索引"
+        );
+    }
+
+    #[test]
+    fn unmanaged_scan_skips_ids_already_in_the_source_of_truth() {
+        let fx = fixture();
+        fx.store
+            .write(AssetType::Command, "review", "真源正文\n".as_bytes())
+            .unwrap();
+        std::fs::write(fx.commands_dir().join("review.md"), "盘上正文\n").unwrap();
+
+        let report = unmanaged(&fx);
+        assert!(
+            report.commands.is_empty(),
+            "已有同名条目不属于「新命令」：{report:?}"
+        );
+    }
+
+    #[test]
+    fn unmanaged_scan_names_files_it_cannot_import() {
+        let fx = fixture();
+        std::fs::write(fx.commands_dir().join("a b.md"), "一\n").unwrap();
+        std::fs::write(fx.commands_dir().join("a-b.md"), "二\n").unwrap();
+        std::fs::write(fx.commands_dir().join("notes.txt"), "不是命令\n").unwrap();
+        std::fs::write(fx.commands_dir().join("好.md"), "中文名\n").unwrap();
+
+        let report = unmanaged(&fx);
+        assert_eq!(
+            report
+                .commands
+                .iter()
+                .map(|found| found.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a-b"]
+        );
+        let skipped: Vec<&str> = report
+            .skipped
+            .iter()
+            .map(|skip| skip.file.as_str())
+            .collect();
+        for expected in ["a-b.md", "notes.txt", "好.md"] {
+            assert!(
+                skipped.contains(&expected),
+                "{expected} 该被点名：{skipped:?}"
+            );
+        }
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.file == "a-b.md" && skip.reason.contains("撞名")),
+            "{:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn import_writes_only_the_selected_new_ids_and_never_overwrites() {
+        let mut fx = fixture();
+        std::fs::write(fx.commands_dir().join("a.md"), "甲\n").unwrap();
+        std::fs::write(fx.commands_dir().join("b.md"), "乙\n").unwrap();
+        std::fs::write(fx.commands_dir().join("c.md"), "新丙\n").unwrap();
+        fx.store
+            .write(AssetType::Command, "c", "旧丙\n".as_bytes())
+            .unwrap();
+
+        let report = import_unmanaged_commands(
+            &fx.store,
+            &mut fx.index,
+            &fx.home,
+            &["a".to_string(), "c".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(report.imported, 1, "{report:?}");
+        assert_eq!(
+            String::from_utf8(fx.store.read(AssetType::Command, "a").unwrap()).unwrap(),
+            "甲\n"
+        );
+        assert!(
+            fx.store.read(AssetType::Command, "b").is_err(),
+            "没勾选的 b 不能被顺带导入"
+        );
+        assert_eq!(
+            String::from_utf8(fx.store.read(AssetType::Command, "c").unwrap()).unwrap(),
+            "旧丙\n",
+            "真源已有同名条目时不能覆盖"
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.file == "c.md" && skip.reason.contains("未覆盖")),
+            "{:?}",
+            report.skipped
+        );
+
+        // 再导一次是幂等的：a 已在真源，不再写。
+        let again =
+            import_unmanaged_commands(&fx.store, &mut fx.index, &fx.home, &["a".to_string()])
+                .unwrap();
+        assert_eq!(again.imported, 0, "{again:?}");
+    }
+
+    #[test]
+    fn unmanaged_scan_honours_the_base_override() {
+        let fx = fixture();
+        let sandbox = tempdir().unwrap();
+        std::fs::create_dir_all(sandbox.path().join(".claude/commands")).unwrap();
+        std::fs::write(
+            sandbox.path().join(".claude/commands/from-sandbox.md"),
+            "沙箱\n",
+        )
+        .unwrap();
+        std::fs::write(fx.commands_dir().join("real-home.md"), "真实 home\n").unwrap();
+        crate::services::agents::save_override(&fx.store, "claude", Some(sandbox.path())).unwrap();
+
+        let report = unmanaged(&fx);
+        assert_eq!(
+            report
+                .commands
+                .iter()
+                .map(|found| found.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["from-sandbox"],
+            "baseOverride 生效时不能再扫真实 home：{report:?}"
         );
     }
 }

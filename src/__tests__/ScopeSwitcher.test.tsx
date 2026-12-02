@@ -22,6 +22,7 @@ vi.mock("../lib/api", () => ({
     listDrifts: vi.fn().mockResolvedValue([]),
     rescanDrift: vi.fn().mockResolvedValue([]),
     verifySkillDeployments: vi.fn().mockResolvedValue([]),
+    getReconcileReport: vi.fn().mockResolvedValue(null),
   },
 }));
 

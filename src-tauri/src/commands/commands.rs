@@ -100,3 +100,29 @@ pub fn scan_commands(state: State<'_, AppState>, agent_id: String) -> Result<Sca
     state.notify_git(format!("scan: commands on {agent_id}"));
     Ok(report)
 }
+
+/// 只读发现 agent 命令目录里、真源还没有的命令。进面板时自动调用，不写任何字节。
+#[tauri::command]
+pub fn scan_unmanaged_commands(
+    state: State<'_, AppState>,
+) -> Result<scan_service::UnmanagedCommandReport, AppError> {
+    scan_service::unmanaged_commands(&state.store, &state.home)
+}
+
+/// 把用户确认过的未纳管命令收进真源；只写新条目，已有同名的一律跳过。
+#[tauri::command]
+pub fn import_unmanaged_commands(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<ScanReport, AppError> {
+    let _guard = state.enter_write()?;
+    let mut index = state
+        .index
+        .lock()
+        .map_err(|_| AppError::InvalidInput("index 锁失败".into()))?;
+    let report =
+        scan_service::import_unmanaged_commands(&state.store, &mut index, &state.home, &ids)?;
+    drop(index);
+    state.notify_git("import: unmanaged commands".to_string());
+    Ok(report)
+}

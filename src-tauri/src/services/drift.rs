@@ -111,18 +111,30 @@ fn disk_matches_expectation(
         // 读不成 UTF-8 就绝不是我们写的那份内容
         return Ok(Some(false));
     };
+    matches_canonical(agent, kind, &entry.asset_id, &disk_text, &canonical).map(Some)
+}
+
+/// 盘上这份内容与真源期望是否等价。漂移检查与同步对账复用同一口径，
+/// 免得两处各判一次、对「用户没改内容」给出不同答案。
+pub(crate) fn matches_canonical(
+    agent: &AgentDescriptor,
+    kind: AssetKind,
+    asset_id: &str,
+    disk_text: &str,
+    canonical: &str,
+) -> Result<bool, AppError> {
     let matches = match kind {
         AssetKind::Rule => {
-            let rule = parse_rule(&entry.asset_id, &canonical)?;
-            rules::body_equals(&disk_text, &rule)?
+            let rule = parse_rule(asset_id, canonical)?;
+            rules::body_equals(disk_text, &rule)?
         }
         AssetKind::Subagent => {
-            let current = parse_subagent(&canonical)?;
-            let file_name = format!("{}{}", entry.asset_id, subagents::extension_for(agent));
-            let mut recovered = match subagents::reverse_subagent(agent, &file_name, &disk_text) {
+            let current = parse_subagent(canonical)?;
+            let file_name = format!("{}{}", asset_id, subagents::extension_for(agent));
+            let mut recovered = match subagents::reverse_subagent(agent, &file_name, disk_text) {
                 Ok(recovered) => recovered,
                 // 解析不出合法子代理 = 内容确实不是我们落的那份
-                Err(_) => return Ok(Some(false)),
+                Err(_) => return Ok(false),
             };
             // name 与 targets 在工具侧没有对应字段，比对时以真源为准
             recovered.name = current.name.clone();
@@ -130,7 +142,7 @@ fn disk_matches_expectation(
             recovered == current
         }
         AssetKind::Prompt => {
-            let parsed = parse_prompt(&entry.asset_id, &canonical)?;
+            let parsed = parse_prompt(asset_id, canonical)?;
             // 提示词是整文件接管，没有派生 frontmatter，按字节比
             disk_text == parsed.body
         }
@@ -143,7 +155,7 @@ fn disk_matches_expectation(
             )))
         }
     };
-    Ok(Some(matches))
+    Ok(matches)
 }
 
 fn ledger_key(kind: AssetKind, asset_id: &str) -> String {

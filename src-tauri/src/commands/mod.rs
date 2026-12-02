@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod import;
 pub mod pi;
 pub mod projects;
+pub mod reconcile;
 pub mod rules;
 pub mod sessions;
 pub mod settings;
