@@ -149,7 +149,7 @@ export function BackupsPanel() {
       setNotice(
         payload.kind === "download"
           ? `已自动从云端恢复 ${payload.restoredFiles} 个文件，删除 ${payload.removedFiles} 个；安全快照：${payload.safetyBackup}`
-          : `已自动上传云端备份（${formatBytes(payload.bytes)}）`,
+          : `已自动同步云端备份（当前 ${formatBytes(payload.bytes)}）`,
       );
       void refresh();
     }).then((stop) => {
@@ -481,8 +481,8 @@ export function BackupsPanel() {
       const size = status.remote?.sizeBytes;
       setNotice(
         size != null
-          ? `已上传云端备份（${formatBytes(size)}）`
-          : "已上传云端备份",
+          ? `云端备份已更新（当前 ${formatBytes(size)}）`
+          : "云端备份已更新",
       );
     } catch {
       // 错误已展示

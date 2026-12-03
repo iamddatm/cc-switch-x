@@ -9,7 +9,7 @@
 use crate::domain::agent::is_known_agent;
 use crate::domain::AssetType;
 use crate::error::AppError;
-use crate::index::Index;
+use crate::index::{sha256_hex, Index};
 use crate::net::archive::{extract_archive, ArchiveLimits};
 use crate::services::git_sync;
 use crate::store::atomic::write_atomic;
@@ -80,6 +80,8 @@ pub struct ArchiveBuild {
     pub created_at: i64,
     pub files: u64,
     pub size_bytes: u64,
+    /// 与 `content_fingerprint` 同源的整包内容指纹。
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,20 +104,63 @@ struct Manifest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ManifestFile {
-    path: String,
-    size: u64,
-    sha256: String,
+pub(crate) struct ManifestFile {
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
 }
 
 impl ManifestFile {
-    fn for_bytes(path: String, bytes: &[u8]) -> Self {
-        Self {
-            path,
-            size: bytes.len() as u64,
-            sha256: sha256_hex(bytes),
+    /// 流式计算文件大小与 sha256，避免把大文件整个读进内存。
+    fn from_file(absolute: &Path, relative: String) -> Result<Self, AppError> {
+        let size = fs::metadata(absolute)?.len();
+        let mut file = fs::File::open(absolute)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
         }
+        Ok(Self {
+            path: relative,
+            size,
+            sha256: format!("{:x}", hasher.finalize()),
+        })
     }
+}
+
+/// 云端按资产增量同步时的一个传输单位：skill 是整个目录，其余资产是单个文件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ManagedAssetKind {
+    Skill,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManagedAsset {
+    /// 相对 store 根的路径：skill 是目录（`assets/skills/<id>`），其余是文件。
+    pub(crate) path: String,
+    pub(crate) kind: ManagedAssetKind,
+    /// 内容哈希：skill 由目录内文件的「路径 + sha256」聚合，单文件就是文件哈希。
+    /// 只用来判断是否需要重新打包上传，与压缩方式无关。
+    pub(crate) content_sha256: String,
+    /// 目录内所有文件原始字节之和（单文件就是文件大小）。
+    pub(crate) size_bytes: u64,
+    pub(crate) file_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManagedInventory {
+    pub(crate) assets: Vec<ManagedAsset>,
+    pub(crate) files: u64,
+    /// 与 `content_fingerprint` 同算法，供云端清单做整体一致性校验。
+    pub(crate) fingerprint: String,
+    /// 完整文件清单；恢复端上限预检与快照清单共用这一份。
+    pub(crate) manifest_files: Vec<ManifestFile>,
 }
 
 pub fn snapshots_dir(store: &Store) -> PathBuf {
@@ -234,12 +279,17 @@ pub fn write_archive_to(
     target: &Path,
     kind: SnapshotKind,
 ) -> Result<ArchiveBuild, AppError> {
-    let files = collect_files(store)?;
-    let mut manifest_files = Vec::with_capacity(files.len());
-    for (absolute, relative) in &files {
-        let bytes = fs::read(absolute)?;
-        manifest_files.push(ManifestFile::for_bytes(relative.clone(), &bytes));
-    }
+    write_archive_from_root(store.root(), target, kind)
+}
+
+/// 按任意根目录（store 或云端恢复合并后的临时目录）写快照包。
+fn write_archive_from_root(
+    root: &Path,
+    target: &Path,
+    kind: SnapshotKind,
+) -> Result<ArchiveBuild, AppError> {
+    let (files, manifest_files) = manifest_files_from_root(root)?;
+    let fingerprint = fingerprint_of_files(&manifest_files);
     let manifest = Manifest {
         format: FORMAT.into(),
         schema: SCHEMA,
@@ -254,6 +304,7 @@ pub fn write_archive_to(
         created_at: manifest.created_at,
         files: manifest.files.len() as u64,
         size_bytes: fs::metadata(target).map(|meta| meta.len()).unwrap_or(0),
+        fingerprint,
     })
 }
 
@@ -278,13 +329,20 @@ fn fingerprint_of_files(files: &[ManifestFile]) -> String {
 
 /// 当前可移植真源的内容指纹，与快照包内 manifest 的 `files` 同源。
 pub fn content_fingerprint(store: &Store) -> Result<String, AppError> {
-    let files = collect_files(store)?;
+    let (_, manifest_files) = manifest_files_from_root(store.root())?;
+    Ok(fingerprint_of_files(&manifest_files))
+}
+
+/// 收集文件并逐一流式计算大小与哈希；快照写入、指纹计算与云端清单共用同一份清单。
+fn manifest_files_from_root(
+    root: &Path,
+) -> Result<(Vec<(PathBuf, String)>, Vec<ManifestFile>), AppError> {
+    let files = collect_files_from_root(root)?;
     let mut manifest_files = Vec::with_capacity(files.len());
     for (absolute, relative) in &files {
-        let bytes = fs::read(absolute)?;
-        manifest_files.push(ManifestFile::for_bytes(relative.clone(), &bytes));
+        manifest_files.push(ManifestFile::from_file(absolute, relative.clone())?);
     }
-    Ok(fingerprint_of_files(&manifest_files))
+    Ok((files, manifest_files))
 }
 
 /// 已有快照包的内容指纹；只读包内 manifest.json，不解压内容。
@@ -300,42 +358,62 @@ pub fn validate_archive_for_restore(path: &Path) -> Result<ArchiveSummary, AppEr
             "本地没有可备份的资产，已拒绝上传".into(),
         ));
     }
+    check_restore_limits(&manifest.files, "备份包")
+}
+
+/// 恢复端解压上限的统一预检；`label` 只用于区分是快照包还是当前真源。
+fn check_restore_limits(files: &[ManifestFile], label: &str) -> Result<ArchiveSummary, AppError> {
     let limits = ArchiveLimits::default();
-    let entries = manifest.files.len() + 1;
+    let entries = files.len() + 1;
     if entries > limits.max_entries {
         return Err(AppError::Cloud(format!(
-            "备份包超过可恢复上限：条目数 {entries} 超过 {}",
+            "{label}超过可恢复上限：条目数 {entries} 超过 {}",
             limits.max_entries
         )));
     }
-    let total_bytes = manifest
-        .files
+    let total_bytes = files
         .iter()
         .map(|file| file.size.max(limits.min_entry_bytes))
         .fold(limits.min_entry_bytes, u64::saturating_add);
     if total_bytes > limits.max_total_bytes {
         return Err(AppError::Cloud(format!(
-            "备份包超过可恢复上限：解压后约 {total_bytes} 字节，上限 {} 字节",
+            "{label}超过可恢复上限：解压后约 {total_bytes} 字节，上限 {} 字节",
             limits.max_total_bytes
         )));
     }
-    let max_depth = manifest
-        .files
+    let max_depth = files
         .iter()
         .map(|file| file.path.split('/').filter(|segment| !segment.is_empty()).count())
         .max()
         .unwrap_or(0);
     if max_depth > limits.max_depth {
         return Err(AppError::Cloud(format!(
-            "备份包超过可恢复上限：路径深度 {max_depth} 超过 {}",
+            "{label}超过可恢复上限：路径深度 {max_depth} 超过 {}",
             limits.max_depth
         )));
     }
     Ok(ArchiveSummary {
-        files: manifest.files.len() as u64,
+        files: files.len() as u64,
         total_bytes,
         max_depth,
     })
+}
+
+/// 云端增量上传前的同一套预检：按资产清单估算恢复端解压上限，
+/// 避免「上传成功、远端却永远恢复不了」。
+pub(crate) fn validate_inventory_for_restore(
+    inventory: &ManagedInventory,
+) -> Result<(), AppError> {
+    if !inventory
+        .manifest_files
+        .iter()
+        .any(|file| file.path != ".gitignore")
+    {
+        return Err(AppError::Cloud(
+            "本地没有可备份的资产，已拒绝上传".into(),
+        ));
+    }
+    check_restore_limits(&inventory.manifest_files, "当前真源").map(|_| ())
 }
 
 fn write_zip(
@@ -365,17 +443,22 @@ fn write_zip(
 
 /// 只收集可移植真源；相对路径统一用 `/`，manifest 与恢复端使用同一套路径。
 fn collect_files(store: &Store) -> Result<Vec<(PathBuf, String)>, AppError> {
+    collect_files_from_root(store.root())
+}
+
+/// 按 store 根收集可移植真源；云端恢复时也用同一套白名单校验临时目录。
+fn collect_files_from_root(root: &Path) -> Result<Vec<(PathBuf, String)>, AppError> {
     let mut files = Vec::new();
     for asset_type in AssetType::ALL {
         walk_files(
-            &store.asset_dir(asset_type),
-            store.root(),
+            &root.join("assets").join(asset_type.dir_name()),
+            root,
             &mut files,
         )?;
     }
-    let agents_dir = store.root().join("agents");
+    let agents_dir = root.join("agents");
     let mut agent_files = Vec::new();
-    walk_files(&agents_dir, store.root(), &mut agent_files)?;
+    walk_files(&agents_dir, root, &mut agent_files)?;
     for (absolute, relative) in agent_files {
         let path = Path::new(&relative);
         let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
@@ -387,12 +470,130 @@ fn collect_files(store: &Store) -> Result<Vec<(PathBuf, String)>, AppError> {
             files.push((absolute, relative));
         }
     }
-    let gitignore = store.root().join(".gitignore");
+    let gitignore = root.join(".gitignore");
     if gitignore.is_file() {
         files.push((gitignore, ".gitignore".into()));
     }
     files.sort_by(|left, right| left.1.cmp(&right.1));
     Ok(files)
+}
+
+/// 把可移植真源按资产分组：skill 目录一个资产，其余文件各自一个资产。
+///
+/// 云端按这个粒度上传：改一个命令只传一个文件，改一个 skill 只传该目录的包。
+pub(crate) fn managed_inventory(store: &Store) -> Result<ManagedInventory, AppError> {
+    managed_inventory_from_root(store.root())
+}
+
+pub(crate) fn managed_inventory_from_root(root: &Path) -> Result<ManagedInventory, AppError> {
+    let (_, manifest_files) = manifest_files_from_root(root)?;
+    let fingerprint = fingerprint_of_files(&manifest_files);
+
+    // 资产键 -> 该资产包含的文件。skill 以 `assets/skills/<id>` 为键，其余以完整路径为键。
+    let mut grouped: BTreeMap<String, (ManagedAssetKind, Vec<ManifestFile>)> = BTreeMap::new();
+    for file in manifest_files.iter() {
+        let (key, kind) = asset_key(&file.path);
+        grouped
+            .entry(key)
+            .or_insert_with(|| (kind, Vec::new()))
+            .1
+            .push(file.clone());
+    }
+    let assets = grouped
+        .into_iter()
+        .map(|(path, (kind, files))| {
+            let content_sha256 = match kind {
+                ManagedAssetKind::Skill => fingerprint_of_files(&files),
+                ManagedAssetKind::File => files
+                    .first()
+                    .map(|file| file.sha256.clone())
+                    .unwrap_or_default(),
+            };
+            ManagedAsset {
+                path,
+                kind,
+                content_sha256,
+                size_bytes: files.iter().map(|file| file.size).sum(),
+                file_count: files.len() as u64,
+            }
+        })
+        .collect();
+    Ok(ManagedInventory {
+        assets,
+        files: manifest_files.len() as u64,
+        fingerprint,
+        manifest_files,
+    })
+}
+
+/// 路径所属的资产键与类型。skill 目录按前三级聚合，其他受管文件各自独立。
+fn asset_key(relative: &str) -> (String, ManagedAssetKind) {
+    let parts: Vec<&str> = relative.split('/').collect();
+    if parts.len() >= 4 && parts[0] == "assets" && parts[1] == "skills" {
+        (parts[..3].join("/"), ManagedAssetKind::Skill)
+    } else {
+        (relative.to_string(), ManagedAssetKind::File)
+    }
+}
+
+/// 把可移植真源复制到临时目录，供云端恢复先本地合并再走快照恢复。
+/// 只复制白名单内的文件，不碰索引、密钥、快照和项目级真源。
+pub(crate) fn copy_managed_tree(store: &Store, target: &Path) -> Result<(), AppError> {
+    for (absolute, relative) in collect_files(store)? {
+        let dest = target.join(&relative);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&absolute, &dest)?;
+    }
+    Ok(())
+}
+
+/// 把一个资产打包成上传对象：skill 打成目录 zip，其余直接复制原文件。
+/// 调用方负责临时路径与清理；`target` 的 sha256 就是远端对象名。
+pub(crate) fn package_asset(
+    store: &Store,
+    asset: &ManagedAsset,
+    target: &Path,
+) -> Result<(), AppError> {
+    if asset.kind == ManagedAssetKind::Skill {
+        write_directory_zip(&store.root().join(&asset.path), target)
+    } else {
+        fs::copy(store.root().join(&asset.path), target)?;
+        Ok(())
+    }
+}
+
+/// skill 目录 zip 的固定顶层目录。解压端会剥掉唯一的顶层目录；固定加一层可确保
+/// 剥掉的是这一层，而不是 skill 内部唯一的子目录（例如内容全在 `refs/` 下时）。
+const SKILL_ARCHIVE_ROOT: &str = "skill";
+
+/// 打包整个目录，固定时间戳与排序，保证同一内容每次得到相同字节与对象名。
+fn write_directory_zip(dir: &Path, target: &Path) -> Result<(), AppError> {
+    let file = fs::File::create(target)?;
+    let mut writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default());
+    let mut entries = Vec::new();
+    walk_files(dir, dir, &mut entries)?;
+    entries.sort_by(|left, right| left.1.cmp(&right.1));
+    for (absolute, relative) in entries {
+        writer
+            .start_file(format!("{SKILL_ARCHIVE_ROOT}/{relative}"), options)
+            .map_err(|error| AppError::Backup(format!("打包资产失败：{error}")))?;
+        let mut input = fs::File::open(absolute)?;
+        std::io::copy(&mut input, &mut writer)?;
+    }
+    writer
+        .finish()
+        .map_err(|error| AppError::Backup(format!("完成资产打包失败：{error}")))?;
+    Ok(())
+}
+
+/// 把已解压/合并后的目录重新打成快照包，交给现有恢复流水线做安全快照与回滚。
+pub(crate) fn write_tree_snapshot(root: &Path, target: &Path) -> Result<(), AppError> {
+    write_archive_from_root(root, target, SnapshotKind::Manual).map(|_| ())
 }
 
 fn walk_files(
@@ -1103,7 +1304,7 @@ fn count_files(dir: &Path) -> u64 {
         .sum()
 }
 
-fn remove_path(path: &Path) -> Result<(), AppError> {
+pub(crate) fn remove_path(path: &Path) -> Result<(), AppError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         // Windows 的目录 junction 只能用 remove_dir 删链接本身；两种都试，不跟随目标。
@@ -1114,11 +1315,6 @@ fn remove_path(path: &Path) -> Result<(), AppError> {
         fs::remove_file(path)?;
     }
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn system_time_millis(time: SystemTime) -> i64 {
@@ -1144,10 +1340,21 @@ pub fn spawn_periodic(app: tauri::AppHandle) {
 const AUTO_SYNCED_EVENT: &str = "cloud-auto-synced";
 /// 上传普通失败后的重试间隔；避免网络抖动时每个 tick 都重新打包上传。
 const UPLOAD_RETRY: Duration = Duration::from_secs(5 * 60);
+/// 远端拒绝写入（配额用尽 / 限流）后的重试间隔：整包重传代价高，按普通失败的
+/// 5 分钟节奏重试只会反复推送几十 MB 并延长限流。
+const UPLOAD_WRITE_RETRY: Duration = Duration::from_secs(60 * 60);
 /// 自动下载探测间隔。
 const DOWNLOAD_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// 本地指纹对账间隔；补捞启动前遗留的未同步改动。
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// 上传失败后的重试间隔：远端拒绝写入时拉长退避，其他错误保持短间隔。
+fn upload_retry_delay(error: &AppError) -> Duration {
+    match error {
+        AppError::CloudWrite(_) => UPLOAD_WRITE_RETRY,
+        _ => UPLOAD_RETRY,
+    }
+}
 
 /// 待上传的改动。只在 worker 内存里存在，重启后由启动对账重新计时。
 struct PendingUpload {
@@ -1294,7 +1501,7 @@ pub fn spawn_change_worker(app: tauri::AppHandle) {
                             pending = Some(PendingUpload {
                                 first_at: failed_at,
                                 last_at: failed_at,
-                                retry_at: Some(failed_at + UPLOAD_RETRY),
+                                retry_at: Some(failed_at + upload_retry_delay(&error)),
                             });
                         }
                     }
@@ -1394,8 +1601,8 @@ pub(crate) fn auto_snapshot_if_changed(
 /// 云端只有一份包，它代表当前真源：内容有变、或云端还不是这份内容时才上传覆盖。
 /// 基线独立于「是否新建了快照」，所以手动上传过的内容、以及上次失败的内容都能被补传。
 ///
-/// 真正上传时返回 `Some(包字节数)`，供 worker 发事件；暂停、未启用、内容一致或
-/// 连接不完整等「本轮无需动作」的情况返回 `Ok(None)`。
+/// 真正上传时返回云端资产总字节数（增量上传可能远小于此值），供 worker 发事件；
+/// 暂停、未启用、内容一致或连接不完整等「本轮无需动作」的情况返回 `Ok(None)`。
 pub(crate) fn auto_upload_if_needed(
     state: &crate::state::AppState,
 ) -> Result<Option<u64>, AppError> {
@@ -1429,7 +1636,7 @@ pub(crate) fn auto_upload_if_needed(
     if runtime.synced_fingerprint.as_deref() == Some(fingerprint.as_str()) {
         return Ok(None);
     }
-    match crate::services::cloud_backup::upload_current(state, SnapshotKind::Auto) {
+    match crate::services::cloud_backup::upload_current(state) {
         // 连接配置不完整（例如密码被清掉）不是故障，等用户补齐后再传。
         Err(AppError::InvalidInput(_)) => Ok(None),
         Ok(status) => Ok(Some(
@@ -1834,6 +2041,159 @@ mod tests {
     }
 
     #[test]
+    fn managed_inventory_groups_skills_and_files() {
+        let (_dir, store, _index) = fixture();
+        write_mcp(&store, "pw", "Playwright");
+        store
+            .write(AssetType::Command, "review", b"# review\n")
+            .unwrap();
+        let skill = store.root().join("assets/skills/demo");
+        std::fs::create_dir_all(skill.join("refs")).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# demo\n").unwrap();
+        std::fs::write(skill.join("refs/a.md"), "a").unwrap();
+
+        let inventory = managed_inventory(&store).unwrap();
+        let skill_asset = inventory
+            .assets
+            .iter()
+            .find(|asset| asset.path == "assets/skills/demo")
+            .expect("skill 目录应聚合成一个资产");
+        assert_eq!(skill_asset.kind, ManagedAssetKind::Skill);
+        assert_eq!(skill_asset.file_count, 2);
+        let command = inventory
+            .assets
+            .iter()
+            .find(|asset| asset.path == "assets/commands/review.md")
+            .expect("命令应是独立资产");
+        assert_eq!(command.kind, ManagedAssetKind::File);
+        assert_eq!(command.file_count, 1);
+
+        let before = inventory.fingerprint.clone();
+        let command_hash = command.content_sha256.clone();
+        std::fs::write(skill.join("refs/a.md"), "b").unwrap();
+        let after = managed_inventory(&store).unwrap();
+        assert_ne!(before, after.fingerprint, "skill 内容变化必须改变整体指纹");
+        let skill_after = after
+            .assets
+            .iter()
+            .find(|asset| asset.path == "assets/skills/demo")
+            .unwrap();
+        assert_ne!(skill_asset.content_sha256, skill_after.content_sha256);
+        assert_eq!(
+            command_hash,
+            after
+                .assets
+                .iter()
+                .find(|asset| asset.path == "assets/commands/review.md")
+                .unwrap()
+                .content_sha256,
+            "未改动的命令内容哈希不该变化"
+        );
+    }
+
+    #[test]
+    fn package_asset_is_deterministic() {
+        let (_dir, store, _index) = fixture();
+        let skill = store.root().join("assets/skills/demo");
+        std::fs::create_dir_all(skill.join("refs")).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# demo\n").unwrap();
+        std::fs::write(skill.join("refs/a.md"), "a").unwrap();
+        let inventory = managed_inventory(&store).unwrap();
+        let asset = inventory
+            .assets
+            .iter()
+            .find(|asset| asset.path == "assets/skills/demo")
+            .unwrap();
+
+        let out = tempdir().unwrap();
+        let first = out.path().join("first.zip");
+        let second = out.path().join("second.zip");
+        package_asset(&store, asset, &first).unwrap();
+        package_asset(&store, asset, &second).unwrap();
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            std::fs::read(&second).unwrap(),
+            "同一 skill 两次打包必须逐字节一致，对象名才能跨设备复用"
+        );
+    }
+
+    #[test]
+    fn package_asset_keeps_nested_skill_layout_after_extract() {
+        // 内容全在唯一子目录下的 skill：解压端不能把这个子目录当成顶层目录剥掉。
+        let (_dir, store, _index) = fixture();
+        let skill = store.root().join("assets/skills/nested");
+        std::fs::create_dir_all(skill.join("refs")).unwrap();
+        std::fs::write(skill.join("refs/a.md"), "a").unwrap();
+        let inventory = managed_inventory(&store).unwrap();
+        let asset = inventory
+            .assets
+            .iter()
+            .find(|asset| asset.path == "assets/skills/nested")
+            .unwrap();
+
+        let out = tempdir().unwrap();
+        let zip = out.path().join("nested.zip");
+        package_asset(&store, asset, &zip).unwrap();
+        let dest = out.path().join("extracted");
+        crate::net::archive::extract_archive(
+            &zip,
+            &dest,
+            &crate::net::archive::ArchiveLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(dest.join("refs/a.md")).unwrap(), b"a");
+        assert!(
+            !dest.join("a.md").exists(),
+            "skill 内部子目录不能被当成顶层目录剥掉"
+        );
+    }
+
+    #[test]
+    fn inventory_over_restore_limit_is_rejected() {
+        let inventory = ManagedInventory {
+            assets: vec![ManagedAsset {
+                path: "assets/skills/big".into(),
+                kind: ManagedAssetKind::Skill,
+                content_sha256: "a".repeat(64),
+                size_bytes: ArchiveLimits::default().max_total_bytes + 1,
+                file_count: 1,
+            }],
+            files: 1,
+            fingerprint: "b".repeat(64),
+            manifest_files: vec![ManifestFile {
+                path: "assets/skills/big/SKILL.md".into(),
+                size: ArchiveLimits::default().max_total_bytes + 1,
+                sha256: "a".repeat(64),
+            }],
+        };
+        let error = validate_inventory_for_restore(&inventory)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("可恢复上限"), "{error}");
+    }
+
+    #[test]
+    fn tree_snapshot_matches_managed_inventory() {
+        let (_dir, store, _index) = fixture();
+        write_mcp(&store, "pw", "Playwright");
+        let inventory = managed_inventory(&store).unwrap();
+        let tree = tempdir().unwrap();
+        copy_managed_tree(&store, tree.path()).unwrap();
+        let zip_dir = tempdir().unwrap();
+        let zip = zip_dir.path().join("restore.zip");
+        write_tree_snapshot(tree.path(), &zip).unwrap();
+
+        let summary = validate_archive_for_restore(&zip).unwrap();
+        assert_eq!(summary.files, inventory.files);
+        assert_eq!(
+            fingerprint_of_archive(&zip).unwrap(),
+            content_fingerprint(&store).unwrap(),
+            "从临时目录重建的快照必须与当前真源同指纹"
+        );
+    }
+
+    #[test]
     fn auto_snapshot_creates_only_when_content_changes() {
         let state = plain_state();
         assert!(auto_snapshot_if_changed(&state, 5).unwrap().is_some());
@@ -1865,6 +2225,19 @@ mod tests {
             upload_deadline(now - std::time::Duration::from_secs(36_000), now, 1),
             now - std::time::Duration::from_secs(21_600)
         );
+    }
+
+    #[test]
+    fn write_refused_upload_backs_off_longer_than_transient_failures() {
+        assert_eq!(
+            upload_retry_delay(&AppError::CloudWrite("quota".into())),
+            UPLOAD_WRITE_RETRY
+        );
+        assert_eq!(
+            upload_retry_delay(&AppError::Cloud("boom".into())),
+            UPLOAD_RETRY
+        );
+        assert!(UPLOAD_WRITE_RETRY > UPLOAD_RETRY);
     }
 
     #[test]
@@ -1951,7 +2324,7 @@ mod tests {
         server.set_fail_put(false);
         auto_upload_if_needed(&state).unwrap();
         assert!(server
-            .object("/dav/ccswitchx/ccswitchx-backup.zip")
+            .object("/dav/ccswitchx/manifest.json")
             .is_some());
         assert_eq!(
             load_runtime_status(&state.store)
@@ -1972,7 +2345,7 @@ mod tests {
 
         assert!(
             server
-                .object("/dav/ccswitchx/ccswitchx-backup.zip")
+                .object("/dav/ccswitchx/manifest.json")
                 .is_some(),
             "手动备份过的内容云端还没有，得补上去"
         );
@@ -1991,11 +2364,11 @@ mod tests {
 
         auto_upload_if_needed(&state).unwrap();
         assert!(server
-            .object("/dav/ccswitchx/ccswitchx-backup.zip")
+            .object("/dav/ccswitchx/manifest.json")
             .is_some());
         assert!(
             list(&state.store).unwrap().is_empty(),
-            "自动上传只打包当前真源，不该顺带建本地快照"
+            "自动上传只同步当前真源，不该顺带建本地快照"
         );
         assert_eq!(
             load_runtime_status(&state.store)

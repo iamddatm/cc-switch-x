@@ -217,6 +217,7 @@ export function CloudSection({
   const knownIncompatible =
     statusVisible &&
     (cloudStatus?.manifest?.compatible === false ||
+      !!cloudStatus?.manifestError ||
       (cloudStatus?.remote?.exists === true && !cloudStatus?.manifest));
   const restoreBlocked =
     !!busy ||
@@ -232,17 +233,19 @@ export function CloudSection({
   )} 小时补传一次，内容没变不重复上传。`;
   const badge = cloudState(cloudStatus, statusVisible);
 
+  const webdavUrl = draft.baseUrl.trim().replace(/\/+$/, "");
+  const remoteDir = draft.remoteDir.trim().replace(/^\/+|\/+$/g, "");
+  const ossPrefix = draft.ossPrefix.trim().replace(/^\/+|\/+$/g, "");
+  // 云端是 manifest + objects/ 目录，不再是单个 zip；这里展示备份所在的远端目录。
   const remotePath =
     provider === "webdav"
-      ? draft.baseUrl.trim()
-        ? `${draft.baseUrl.trim().replace(/\/+$/, "")}/${draft.remoteDir
-            .trim()
-            .replace(/^\/+/, "")}/ccswitchx-backup.zip`
+      ? webdavUrl
+        ? `${webdavUrl}/${remoteDir ? `${remoteDir}/` : ""}`
         : "—"
       : draft.ossRegion.trim() && draft.ossBucket.trim()
-        ? `${draft.ossBucket.trim()}.s3.oss-${draft.ossRegion.trim()}.aliyuncs.com/${draft.ossPrefix
-            .trim()
-            .replace(/^\/+/, "")}/ccswitchx-backup.zip`
+        ? `${draft.ossBucket.trim()}.s3.oss-${draft.ossRegion.trim()}.aliyuncs.com/${
+            ossPrefix ? `${ossPrefix}/` : ""
+          }`
         : "—";
 
   return (
@@ -580,8 +583,10 @@ export function CloudSection({
             </div>
             <p className="text-caption text-fg-3">
               {active
-                ? "上传会把当前真源打包并覆盖云端唯一一份备份；恢复前会自动创建本地安全快照。"
+                ? "上传按资产增量同步：只传改动过的 skill、命令等；恢复前会自动创建本地安全快照。"
                 : "先保存完整连接配置，再启用此通道；同一时刻只能启用一种云端备份。"}
+              {provider === "webdav" &&
+                " 测试连接会写入并删除一个临时小文件，以确认远端可写。"}
             </p>
           </div>
 
@@ -589,7 +594,7 @@ export function CloudSection({
             <>
               <div className="grid grid-cols-2 gap-3 px-4 py-3 sm:grid-cols-3">
                 <div className="min-w-0">
-                  <p className="text-caption text-fg-3">远端对象</p>
+                  <p className="text-caption text-fg-3">远端目录</p>
                   <p
                     className="truncate font-mono text-caption text-fg-1"
                     title={remotePath}

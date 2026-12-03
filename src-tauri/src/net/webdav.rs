@@ -19,6 +19,8 @@ use std::time::Duration;
 pub const BACKUP_OBJECT: &str = "ccswitchx-backup.zip";
 /// 备份包旁边的描述文件：记录上传设备、版本与包的哈希，供换机时先看不用先下载。
 pub const MANIFEST_OBJECT: &str = "manifest.json";
+/// 按内容寻址的资产对象统一放在这个子目录下，对象名就是内容 sha256。
+pub const OBJECTS_DIR: &str = "objects";
 pub const MAX_CLOUD_BYTES: u64 = 512 * 1024 * 1024;
 /// manifest 只描述一个包，正常只有几百字节；上限防止被别的应用塞进大文件。
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -125,7 +127,19 @@ impl WebDavClient {
 
     /// 逐级创建远端目录；405 表示目录已存在。
     pub fn ensure_dir(&self) -> Result<(), AppError> {
-        let segments: Vec<&str> = self.config.remote_dir.split('/').collect();
+        self.ensure_dirs(&[])
+    }
+
+    /// 确保云备份根目录与内容对象目录都存在。WebDAV 不会为 PUT 隐式建目录，
+    /// 首次上传前必须显式创建，否则 RFC 4918 服务器会回 409。
+    pub fn ensure_object_dir(&self) -> Result<(), AppError> {
+        self.ensure_dirs(&[OBJECTS_DIR])
+    }
+
+    /// 创建 `remote_dir` 及其后的 `extra` 子目录；任一层已存在时 405 视为成功。
+    fn ensure_dirs(&self, extra: &[&str]) -> Result<(), AppError> {
+        let mut segments: Vec<&str> = self.config.remote_dir.split('/').collect();
+        segments.extend_from_slice(extra);
         for count in 1..=segments.len() {
             let url = self.dir_url(&segments[..count])?;
             let response = self
@@ -219,7 +233,10 @@ impl WebDavClient {
             .map_err(transport_error("PUT"))?;
         let status = response.status();
         if !status.is_success() {
-            if matches!(status.as_u16(), 401 | 403) {
+            if status.as_u16() == 403 {
+                return Err(write_refused("PUT", status));
+            }
+            if status.as_u16() == 401 {
                 return Err(auth_error(status));
             }
             return Err(status_error("PUT", status));
@@ -281,7 +298,18 @@ impl WebDavClient {
         max_bytes: u64,
         on_progress: Option<&dyn Fn(u64, u64)>,
     ) -> Result<DownloadOutcome, AppError> {
-        let url = self.object_url()?;
+        self.get_object_to_file(BACKUP_OBJECT, dest, max_bytes, on_progress)
+    }
+
+    /// 按对象名下载（manifest / `objects/<sha>`），逻辑同备份包下载。
+    pub fn get_object_to_file(
+        &self,
+        name: &str,
+        dest: &Path,
+        max_bytes: u64,
+        on_progress: Option<&dyn Fn(u64, u64)>,
+    ) -> Result<DownloadOutcome, AppError> {
+        let url = self.remote_url(name)?;
         let username = self.config.username.clone();
         let password = self.config.password.clone();
         download_to_file(
@@ -294,10 +322,85 @@ impl WebDavClient {
         )
     }
 
-    /// 连接测试：目录可创建 / 已存在，对象可 HEAD；404 视为成功。
+    /// 读任意对象的元数据（manifest、资产对象）。
+    pub fn head_object_named(&self, name: &str) -> Result<RemoteObject, AppError> {
+        self.head_object(name)
+    }
+
+    /// 直接写一个内容寻址对象。对象名由内容哈希决定，不会覆盖别的版本；
+    /// 写完 HEAD 回读大小，避免把截断的对象写进 manifest。
+    pub fn put_object(
+        &self,
+        name: &str,
+        source: &Path,
+        content_type: &str,
+    ) -> Result<RemoteObject, AppError> {
+        let metadata = fs::metadata(source)?;
+        if !metadata.is_file() {
+            return Err(AppError::InvalidInput("上传源不是文件".into()));
+        }
+        let length = metadata.len();
+        if length > MAX_CLOUD_BYTES {
+            return Err(AppError::Cloud(format!(
+                "云端对象超过上传上限（{MAX_CLOUD_BYTES} 字节）"
+            )));
+        }
+        let url = self.remote_url(name)?;
+        self.put_file(source, length, url, content_type)?;
+        let remote = self.head_object(name)?;
+        if !remote.exists {
+            return Err(AppError::Cloud("上传后远端对象不存在".into()));
+        }
+        if let Some(size) = remote.size_bytes {
+            if size != length {
+                return Err(AppError::Cloud(format!(
+                    "上传后远端大小不一致：本地 {length} 字节，远端 {size} 字节"
+                )));
+            }
+        }
+        Ok(remote)
+    }
+
+    /// 删除一个对象；对象不存在按成功处理。
+    pub fn delete_object(&self, name: &str) -> Result<(), AppError> {
+        self.delete_url(self.remote_url(name)?)
+    }
+
+    /// 连接测试：目录可创建 / 已存在，对象可读，并写入一个临时小对象确认写权限。
+    ///
+    /// 只做 MKCOL / PROPFIND 的测试在「读正常、写被拒」时仍会通过：坚果云免费版
+    /// 上传流量用尽后对所有 PUT 回 403，而列目录与下载不受影响。用户不该等到
+    /// 上传整包才发现写不了。
     pub fn test(&self) -> Result<(), AppError> {
         self.ensure_dir()?;
         let _ = self.head()?;
+        self.probe_write()?;
+        Ok(())
+    }
+
+    /// 写两个字节再删除，验证远端确实可写；不留下探测文件。
+    fn probe_write(&self) -> Result<(), AppError> {
+        let name = format!(
+            "write-probe-{}.txt",
+            chrono::Utc::now().timestamp_millis()
+        );
+        let url = self.remote_url(&name)?;
+        let response = self
+            .request(Method::PUT, url.clone())
+            .header(CONTENT_TYPE, "text/plain")
+            .header(CONTENT_LENGTH, 2)
+            .body(Body::from(b"ok".to_vec()))
+            .send()
+            .map_err(transport_error("PUT"))?;
+        let status = response.status();
+        if status.as_u16() == 403 {
+            return Err(write_refused("PUT", status));
+        }
+        if !status.is_success() {
+            return Err(status_error("PUT", status));
+        }
+        // 删除失败不判测试失败：写权限已证实，残留两个字节不值得让用户重测。
+        let _ = self.delete_url(url);
         Ok(())
     }
 
@@ -322,7 +425,7 @@ impl WebDavClient {
         let temp_url = self.temp_url(&temp_name)?;
         let final_url = self.object_url()?;
 
-        if let Err(error) = self.put_file(source, length, temp_url.clone()) {
+        if let Err(error) = self.put_file(source, length, temp_url.clone(), "application/zip") {
             let _ = self.delete_url(temp_url.clone());
             return Err(error);
         }
@@ -337,7 +440,7 @@ impl WebDavClient {
         if matches!(move_status.as_u16(), 405 | 409 | 501) {
             // 405/501：服务器不支持 MOVE；409：坚果云这类服务拒绝覆盖式 MOVE（目标已存在）。
             // 两者都退回直写最终对象；直写成功前不动临时对象，失败时它是唯一的完整副本。
-            if let Err(error) = self.put_file(source, length, final_url) {
+            if let Err(error) = self.put_file(source, length, final_url, "application/zip") {
                 return Err(AppError::Cloud(format!(
                     "WebDAV MOVE 被拒绝（HTTP {move_status}），直写最终对象也失败：{error}"
                 )));
@@ -345,6 +448,9 @@ impl WebDavClient {
             let _ = self.delete_url(temp_url);
         } else if !move_status.is_success() {
             let _ = self.delete_url(temp_url);
+            if move_status.as_u16() == 403 {
+                return Err(write_refused("MOVE", move_status));
+            }
             return Err(status_error("MOVE", move_status));
         }
 
@@ -374,18 +480,27 @@ impl WebDavClient {
         }
     }
 
-    fn put_file(&self, source: &Path, length: u64, url: Url) -> Result<(), AppError> {
+    fn put_file(
+        &self,
+        source: &Path,
+        length: u64,
+        url: Url,
+        content_type: &str,
+    ) -> Result<(), AppError> {
         let file = fs::File::open(source)?;
         let response = self
             .request(Method::PUT, url)
             .timeout(transfer_timeout(length))
-            .header(CONTENT_TYPE, "application/zip")
+            .header(CONTENT_TYPE, content_type)
             .header(CONTENT_LENGTH, length)
             .body(Body::sized(file, length))
             .send()
             .map_err(transport_error("PUT"))?;
         let status = response.status();
         if !status.is_success() {
+            if status.as_u16() == 403 {
+                return Err(write_refused("PUT", status));
+            }
             return Err(status_error("PUT", status));
         }
         Ok(())
@@ -640,6 +755,14 @@ fn auth_error(status: StatusCode) -> AppError {
     ))
 }
 
+/// 写请求的 403：凭据已通过，但服务端拒绝写入。坚果云免费版上传流量用尽时
+/// 对 PUT 一律回 403（读操作不受影响）；限流或目录只读也会落到同一状态码。
+fn write_refused(operation: &'static str, status: StatusCode) -> AppError {
+    AppError::CloudWrite(format!(
+        "WebDAV {operation} 被远端拒绝写入（HTTP {status}）：可能是上传流量或存储空间已用尽、目录不可写，或请求被临时限流；请先在服务商处检查配额，确认后重试"
+    ))
+}
+
 pub(crate) fn oversize_error(max_bytes: u64) -> AppError {
     AppError::Cloud(format!("云端备份超过下载上限（{max_bytes} 字节）"))
 }
@@ -862,6 +985,12 @@ pub(crate) mod test_support {
         redirect: bool,
         fail_put: bool,
         fail_put_after: Option<usize>,
+        /// 模拟配额用尽的坚果云：所有 PUT 返回 403，读操作不受影响。
+        deny_put: bool,
+        /// 模拟目标不允许改名/覆盖：MOVE 返回 403。
+        deny_move: bool,
+        /// 模拟 RFC 4918 服务器：PUT 的父集合不存在时回 409。
+        require_parent_collections: bool,
         put_attempts: usize,
         truncate_after_put: bool,
         head_size_override: Option<u64>,
@@ -899,6 +1028,9 @@ pub(crate) mod test_support {
                 redirect: false,
                 fail_put: false,
                 fail_put_after: None,
+                deny_put: false,
+                deny_move: false,
+                require_parent_collections: false,
                 put_attempts: 0,
                 truncate_after_put: false,
                 head_size_override: None,
@@ -985,6 +1117,24 @@ pub(crate) mod test_support {
             self.state.lock().unwrap().fail_put = fail;
         }
 
+        /// 所有 PUT 回 403：模拟上传流量用尽。
+        pub(crate) fn set_deny_put(&self, deny: bool) {
+            self.state.lock().unwrap().deny_put = deny;
+        }
+
+        /// MOVE 回 403：模拟远端拒绝改名/覆盖。
+        pub(crate) fn set_deny_move(&self, deny: bool) {
+            self.state.lock().unwrap().deny_move = deny;
+        }
+
+        /// 要求 PUT 的父集合已存在：模拟 RFC 4918 服务器。
+        pub(crate) fn set_require_parent_collections(&self, require: bool) {
+            self.state
+                .lock()
+                .unwrap()
+                .require_parent_collections = require;
+        }
+
         /// 前 `n` 次 PUT 成功，之后失败；用于覆盖「临时对象已传、直写最终对象失败」。
         pub(crate) fn set_fail_put_after(&self, attempts: usize) {
             self.state.lock().unwrap().fail_put_after = Some(attempts);
@@ -1067,6 +1217,21 @@ pub(crate) mod test_support {
                 }
             }
             "PUT" => {
+                if state.deny_put {
+                    respond(&mut stream, "403 Forbidden", &[], b"");
+                    return;
+                }
+                if state.require_parent_collections {
+                    let parent = path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+                    let parent_exists = state
+                        .collections
+                        .iter()
+                        .any(|collection| collection.trim_end_matches('/') == parent);
+                    if !parent_exists {
+                        respond(&mut stream, "409 Conflict", &[], b"");
+                        return;
+                    }
+                }
                 state.put_attempts += 1;
                 let should_fail = state.fail_put
                     || state
@@ -1084,7 +1249,9 @@ pub(crate) mod test_support {
                 }
             }
             "MOVE" => {
-                if state.reject_move {
+                if state.deny_move {
+                    respond(&mut stream, "403 Forbidden", &[], b"");
+                } else if state.reject_move {
                     respond(&mut stream, "405 Method Not Allowed", &[], b"");
                 } else if state.fail_move {
                     respond(&mut stream, "500 Internal Server Error", &[], b"");
@@ -1508,6 +1675,65 @@ mod tests {
         server.set_redirect(true);
         let client = client_for(&server);
         assert!(client.test().is_err());
+    }
+
+    #[test]
+    fn test_connection_writes_and_removes_probe_object() {
+        let server = FakeWebDav::start("me", "pw");
+        let client = client_for(&server);
+        client.test().unwrap();
+        assert_eq!(server.request_count("PUT"), 1);
+        assert_eq!(server.request_count("DELETE"), 1);
+        assert!(server.paths().is_empty(), "写入探测不应在远端留下文件");
+    }
+
+    #[test]
+    fn put_object_creates_missing_object_collection() {
+        // RFC 4918 服务器在父集合不存在时对 PUT 回 409：上传前必须先建 objects/。
+        let server = FakeWebDav::start("me", "pw");
+        server.set_require_parent_collections(true);
+        let client = client_for(&server);
+        let file = temp_file(b"data");
+
+        client.ensure_object_dir().unwrap();
+        client
+            .put_object("objects/abc", file.path(), "application/octet-stream")
+            .unwrap();
+
+        assert!(server.object("/dav/ccswitchx/objects/abc").is_some());
+    }
+
+    #[test]
+    fn test_connection_reports_write_refused_without_uploading_archive() {
+        let server = FakeWebDav::start("me", "pw");
+        server.set_deny_put(true);
+        let client = client_for(&server);
+        let error = client.test().unwrap_err();
+        assert!(matches!(error, AppError::CloudWrite(_)), "{error}");
+        assert!(error.to_string().contains("拒绝写入"), "{error}");
+    }
+
+    #[test]
+    fn put_refused_reports_write_refused_and_cleans_temp() {
+        let server = FakeWebDav::start("me", "pw");
+        server.set_deny_put(true);
+        let client = client_for(&server);
+        let file = temp_file(b"data");
+        let error = client.put(file.path()).unwrap_err();
+        assert!(matches!(error, AppError::CloudWrite(_)), "{error}");
+        assert!(error.to_string().contains("拒绝写入"), "{error}");
+        assert!(server.paths().iter().all(|path| !path.contains(".tmp-")));
+    }
+
+    #[test]
+    fn move_refused_reports_write_refused() {
+        let server = FakeWebDav::start("me", "pw");
+        server.set_deny_move(true);
+        let client = client_for(&server);
+        let file = temp_file(b"data");
+        let error = client.put(file.path()).unwrap_err();
+        assert!(matches!(error, AppError::CloudWrite(_)), "{error}");
+        assert!(error.to_string().contains("MOVE"), "{error}");
     }
 
     #[test]

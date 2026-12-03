@@ -40,6 +40,10 @@ pub enum AppError {
     /// 消息自带「认证失败」字样，沿用原有用户可见文案。
     #[error("{0}")]
     CloudAuth(String),
+    /// 远端拒绝写入（写请求的 403）：常见于上传流量 / 空间配额用尽或临时限流。
+    /// 与 `CloudAuth` 分开：凭据没问题，自动任务只需拉长退避，不该当成认证故障。
+    #[error("{0}")]
+    CloudWrite(String),
     #[error("开机自启设置失败：{0}")]
     Autostart(String),
     #[error("来源无效：{0}")]

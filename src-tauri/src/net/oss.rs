@@ -148,7 +148,10 @@ impl OssClient {
             .map_err(transport_error("PUT"))?;
         let status = response.status();
         if !status.is_success() {
-            if matches!(status.as_u16(), 401 | 403) {
+            if status.as_u16() == 403 {
+                return Err(write_refused("PUT", status));
+            }
+            if status.as_u16() == 401 {
                 return Err(auth_error(status));
             }
             return Err(status_error("PUT", status));
@@ -225,7 +228,10 @@ impl OssClient {
             .map_err(transport_error("PUT"))?;
         let status = response.status();
         if !status.is_success() {
-            if matches!(status.as_u16(), 401 | 403) {
+            if status.as_u16() == 403 {
+                return Err(write_refused("PUT", status));
+            }
+            if status.as_u16() == 401 {
                 return Err(auth_error(status));
             }
             return Err(status_error("PUT", status));
@@ -263,7 +269,18 @@ impl OssClient {
         max_bytes: u64,
         on_progress: Option<&dyn Fn(u64, u64)>,
     ) -> Result<DownloadOutcome, AppError> {
-        let url = self.object_url(BACKUP_OBJECT)?;
+        self.get_object_to_file(BACKUP_OBJECT, dest, max_bytes, on_progress)
+    }
+
+    /// 按对象键下载（manifest / `objects/<sha>`），逻辑同备份包下载。
+    pub fn get_object_to_file(
+        &self,
+        name: &str,
+        dest: &Path,
+        max_bytes: u64,
+        on_progress: Option<&dyn Fn(u64, u64)>,
+    ) -> Result<DownloadOutcome, AppError> {
+        let url = self.object_url(name)?;
         let sign_url = url.clone();
         download_to_file(
             &self.client,
@@ -281,6 +298,76 @@ impl OssClient {
                 Err(_) => request,
             },
         )
+    }
+
+    /// 读任意对象的元数据（manifest、资产对象）。
+    pub fn head_object_named(&self, name: &str) -> Result<RemoteObject, AppError> {
+        self.head_object(name)
+    }
+
+    /// 直接写一个内容寻址对象，写完 HEAD 回读大小。
+    pub fn put_object(
+        &self,
+        name: &str,
+        source: &Path,
+        content_type: &str,
+    ) -> Result<RemoteObject, AppError> {
+        let metadata = fs::metadata(source)?;
+        if !metadata.is_file() {
+            return Err(AppError::InvalidInput("上传源不是文件".into()));
+        }
+        let length = metadata.len();
+        if length > MAX_CLOUD_BYTES {
+            return Err(AppError::Cloud(format!(
+                "云端对象超过上传上限（{MAX_CLOUD_BYTES} 字节）"
+            )));
+        }
+        let payload_hash = sha256_file(source)?;
+        let file = fs::File::open(source)?;
+        let response = self
+            .signed(Method::PUT, self.object_url(name)?, &payload_hash)?
+            .timeout(transfer_timeout(length))
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, length)
+            .body(Body::sized(file, length))
+            .send()
+            .map_err(transport_error("PUT"))?;
+        let status = response.status();
+        if !status.is_success() {
+            if status.as_u16() == 403 {
+                return Err(write_refused("PUT", status));
+            }
+            if status.as_u16() == 401 {
+                return Err(auth_error(status));
+            }
+            return Err(status_error("PUT", status));
+        }
+        let remote = self.head_object(name)?;
+        if !remote.exists {
+            return Err(AppError::Cloud("上传后远端对象不存在".into()));
+        }
+        if let Some(size) = remote.size_bytes {
+            if size != length {
+                return Err(AppError::Cloud(format!(
+                    "上传后远端大小不一致：本地 {length} 字节，远端 {size} 字节"
+                )));
+            }
+        }
+        Ok(remote)
+    }
+
+    /// 删除一个对象；不存在按成功处理。
+    pub fn delete_object(&self, name: &str) -> Result<(), AppError> {
+        let response = self
+            .signed(Method::DELETE, self.object_url(name)?, EMPTY_SHA256)?
+            .send()
+            .map_err(transport_error("DELETE"))?;
+        let status = response.status();
+        if status.is_success() || status.as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(status_error("DELETE", status))
+        }
     }
 
     /// 连接测试：HEAD 备份对象；对象不存在（404）视为连接可用。
@@ -371,6 +458,13 @@ impl OssClient {
 fn auth_error(status: StatusCode) -> AppError {
     AppError::CloudAuth(format!(
         "OSS 认证失败（HTTP {status}），请检查 AccessKey ID 与 Secret"
+    ))
+}
+
+/// 写请求的 403：凭据已通过，但 Bucket 策略或配额拒绝写入。
+fn write_refused(operation: &'static str, status: StatusCode) -> AppError {
+    AppError::CloudWrite(format!(
+        "OSS {operation} 被远端拒绝写入（HTTP {status}）：请检查 Bucket 写权限与配额，或稍后重试"
     ))
 }
 

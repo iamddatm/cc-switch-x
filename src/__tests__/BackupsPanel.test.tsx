@@ -136,6 +136,7 @@ const cloudStatus: CloudStatus = {
     deviceName: "DESKTOP-TEST",
     createdAt: Date.now() - 300_000,
     files: 12,
+    totalBytes: 12_345,
     schema: 1,
     compatible: true,
   },
@@ -466,7 +467,7 @@ test("conflict resolution must be confirmed before force push", async () => {
 test("renders cloud backup section and remote status", async () => {
   render(<BackupsPanel />);
   expect(await screen.findByText("云备份（WebDAV）")).toBeInTheDocument();
-  expect(screen.getByText(/ccswitchx\/ccswitchx-backup\.zip/)).toBeInTheDocument();
+  expect(screen.getByText(/\/dav\/ccswitchx\/$/)).toBeInTheDocument();
   expect(screen.getByText("云端有备份")).toBeInTheDocument();
   // manifest 描述上传来源：换机时先看清是哪台机器、哪个版本传的包。
   expect(screen.getByText("DESKTOP-TEST · v0.10.0")).toBeInTheDocument();

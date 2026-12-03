@@ -176,8 +176,10 @@ export interface CloudManifestInfo {
   deviceName: string;
   createdAt: number;
   files: number;
+  /** 全部资产对象字节数之和，面板上显示为远端大小。 */
+  totalBytes: number;
   schema: number;
-  /** format/schema 与本机一致时才为真；不兼容的包不能恢复。 */
+  /** format/schema 与本机一致时才为真；不兼容的备份不能恢复。 */
   compatible: boolean;
 }
 
