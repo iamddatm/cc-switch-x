@@ -8,6 +8,7 @@ pub mod git;
 pub mod hooks;
 pub mod import;
 pub mod pi;
+pub mod plugins;
 pub mod projects;
 pub mod reconcile;
 pub mod rules;

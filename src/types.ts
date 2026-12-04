@@ -6,8 +6,44 @@ export type AssetType =
   | "subagent"
   | "hook"
   | "command";
-export type Pane = AssetType | "sessions" | "agents" | "network" | "backup" | "settings";
+export type Pane =
+  | AssetType
+  | "sessions"
+  | "agents"
+  | "plugins"
+  | "network"
+  | "backup"
+  | "settings";
 export type Theme = "light" | "dark" | "system";
+
+/** Claude Code 插件；id 是 `name@marketplace`。 */
+export interface PluginEntry {
+  id: string;
+  name: string;
+  marketplace: string;
+  version: string | null;
+  enabled: boolean;
+  scope: string | null;
+  projectPath: string | null;
+  installPath: string | null;
+  updatedAt: string | null;
+  /** 只有 user 范围的插件由本应用管理；project/local 跟随项目，只读展示。 */
+  manageable: boolean;
+}
+
+export interface PluginMarketplace {
+  name: string;
+  source: string;
+  repo: string | null;
+  installLocation: string | null;
+}
+
+export interface PluginActionOutcome {
+  id: string;
+  /** 操作确实改了东西；更新时已经是最新版为 false。 */
+  changed: boolean;
+  message: string | null;
+}
 
 export interface AssetSummary {
   assetType: AssetType;

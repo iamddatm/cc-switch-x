@@ -19,6 +19,7 @@ import { CommandsPanel } from "../../panels/CommandsPanel";
 import { HooksPanel } from "../../panels/HooksPanel";
 import { McpPanel } from "../../panels/McpPanel";
 import { NetworkPanel } from "../../panels/NetworkPanel";
+import { PluginsPanel } from "../../panels/PluginsPanel";
 import { ProjectSkillsPanel } from "../../panels/ProjectSkillsPanel";
 import { PromptsPanel } from "../../panels/PromptsPanel";
 import { RulesPanel } from "../../panels/RulesPanel";
@@ -37,6 +38,7 @@ const GLOBAL_ONLY_PANES = new Set<Pane>([
   "rule",
   "subagent",
   "hook",
+  "plugins",
 ]);
 
 function ProjectEmptyState({ onAdd }: { onAdd: () => void }) {
@@ -111,6 +113,7 @@ export function AppShell() {
     subagent: <SubagentsPanel />,
     hook: <HooksPanel />,
     sessions: <SessionsPanel project={scope === "project" ? projects.active : null} />,
+    plugins: <PluginsPanel />,
     agents: <AgentsPanel />,
     network: <NetworkPanel />,
     backup: <BackupsPanel />,

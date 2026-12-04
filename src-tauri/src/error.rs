@@ -32,6 +32,8 @@ pub enum AppError {
     Backup(String),
     #[error("Git 操作失败：{0}")]
     Git(String),
+    #[error("插件操作失败：{0}")]
+    Plugin(String),
     #[error("项目操作失败：{0}")]
     Project(String),
     #[error("云备份失败：{0}")]

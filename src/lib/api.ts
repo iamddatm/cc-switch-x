@@ -77,6 +77,9 @@ import type {
   UnmanagedImportReport,
   UnmanagedSkillReport,
   UpdateInfo,
+  PluginActionOutcome,
+  PluginEntry,
+  PluginMarketplace,
 } from "../types";
 
 export const api = {
@@ -336,6 +339,23 @@ export const api = {
   repairSkillDeployments: () => invoke<SkillRepairReport>("repair_skill_deployments"),
 
   scanSessions: () => invoke<SessionScanReport>("scan_sessions"),
+  listClaudePlugins: () => invoke<PluginEntry[]>("list_claude_plugins"),
+  listClaudePluginMarketplaces: () =>
+    invoke<PluginMarketplace[]>("list_claude_plugin_marketplaces"),
+  installClaudePlugin: (id: string) =>
+    invoke<PluginActionOutcome>("install_claude_plugin", { id }),
+  uninstallClaudePlugin: (id: string) =>
+    invoke<PluginActionOutcome>("uninstall_claude_plugin", { id }),
+  setClaudePluginEnabled: (id: string, enabled: boolean) =>
+    invoke<PluginActionOutcome>("set_claude_plugin_enabled", { id, enabled }),
+  updateClaudePlugin: (id: string) =>
+    invoke<PluginActionOutcome>("update_claude_plugin", { id }),
+  addClaudePluginMarketplace: (source: string) =>
+    invoke<PluginActionOutcome>("add_claude_plugin_marketplace", { source }),
+  removeClaudePluginMarketplace: (name: string) =>
+    invoke<PluginActionOutcome>("remove_claude_plugin_marketplace", { name }),
+  refreshClaudePluginMarketplaces: () =>
+    invoke<PluginActionOutcome>("refresh_claude_plugin_marketplaces"),
   listSessions: (agentId?: string, query?: string, offset?: number, limit?: number) =>
     invoke<SessionSummary[]>("list_sessions", { agentId, query, offset, limit }),
   getSession: (agentId: string, sessionId: string, offset?: number, limit?: number) =>

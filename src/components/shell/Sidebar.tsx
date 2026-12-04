@@ -5,6 +5,7 @@ import {
   Globe,
   History,
   Layers,
+  Puzzle,
   ScrollText,
   Server,
   Settings,
@@ -22,7 +23,7 @@ interface SidebarItem {
   icon: LucideIcon;
 }
 
-/** 常用资产放最上面，会话是日常入口，Agents / 网络 / 备份 / 设置沉到底部。 */
+/** 常用资产放最上面，会话与插件是日常入口，Agents / 网络 / 备份 / 设置沉到底部。 */
 const ASSET_ITEMS: SidebarItem[] = [
   { pane: "skill", label: "Skills", icon: Sparkles },
   { pane: "mcp", label: "MCP", icon: Server },
@@ -33,7 +34,10 @@ const ASSET_ITEMS: SidebarItem[] = [
   { pane: "hook", label: "Hooks", icon: Webhook },
 ];
 
-const TOOL_ITEMS: SidebarItem[] = [{ pane: "sessions", label: "会话", icon: History }];
+const TOOL_ITEMS: SidebarItem[] = [
+  { pane: "sessions", label: "会话", icon: History },
+  { pane: "plugins", label: "插件", icon: Puzzle },
+];
 
 const MANAGE_ITEMS: SidebarItem[] = [
   { pane: "agents", label: "Agents", icon: Layers },
