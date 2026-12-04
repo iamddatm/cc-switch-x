@@ -212,6 +212,9 @@ struct DiscoveryCache {
     fetched_at: u64,
     /// 实际命中的分支：配置写 main 但上游只有 master 时，缓存要记住真正读的那条。
     branch: String,
+    /// 探测到的分支最新 commit；旧缓存没有该字段，视为未知（下次会下载一次补齐）。
+    #[serde(default)]
+    commit_sha: Option<String>,
     skills: Vec<DiscoverableSkill>,
 }
 
@@ -241,22 +244,28 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn read_cache(store: &Store, repo: &SkillRepo, force: bool) -> Option<DiscoveryCache> {
-    if force {
-        return None;
-    }
+/// 读取可用缓存；是否过期由调用方结合 `cache_expired` 判断。
+/// 过期的扫描结果仍有价值：探测到 commit 未变化时可以刷新时间戳直接复用。
+fn read_cache(store: &Store, repo: &SkillRepo) -> Option<DiscoveryCache> {
     let bytes = std::fs::read(cache_path(store, repo)).ok()?;
     let cache: DiscoveryCache = serde_json::from_slice(&bytes).ok()?;
     if cache.version != DISCOVERY_CACHE_VERSION {
         return None;
     }
-    if unix_now().saturating_sub(cache.fetched_at) > DISCOVERY_CACHE_TTL_SECS {
-        return None;
-    }
     Some(cache)
 }
 
-fn write_cache(store: &Store, repo: &SkillRepo, branch: &str, skills: &[DiscoverableSkill]) {
+fn cache_expired(cache: &DiscoveryCache) -> bool {
+    unix_now().saturating_sub(cache.fetched_at) > DISCOVERY_CACHE_TTL_SECS
+}
+
+fn write_cache(
+    store: &Store,
+    repo: &SkillRepo,
+    branch: &str,
+    commit_sha: Option<&str>,
+    skills: &[DiscoverableSkill],
+) {
     let path = cache_path(store, repo);
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
@@ -267,6 +276,7 @@ fn write_cache(store: &Store, repo: &SkillRepo, branch: &str, skills: &[Discover
         version: DISCOVERY_CACHE_VERSION,
         fetched_at: unix_now(),
         branch: branch.to_string(),
+        commit_sha: commit_sha.map(str::to_string),
         skills: skills.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&entry) {
@@ -282,15 +292,52 @@ fn discover_repo<F: RepoFetcher>(
     installed: &[SkillMeta],
     force: bool,
 ) -> Result<Vec<DiscoverableSkill>, AppError> {
-    if let Some(cache) = read_cache(store, repo, force) {
-        // 安装标记易变，缓存只用扫描结果，每次按当前真源重算。
-        return Ok(apply_installed_flags(store, repo, cache.skills, installed));
+    let mut cached = read_cache(store, repo);
+    // 缓存未过期且不是手动刷新：直接复用，不联网。
+    if !force && cached.as_ref().is_some_and(|cache| !cache_expired(cache)) {
+        if let Some(cache) = cached.take() {
+            // 安装标记易变，缓存只用扫描结果，每次按当前真源重算。
+            return Ok(apply_installed_flags(store, repo, cache.skills, installed));
+        }
     }
+
     let parsed = parse_github_input(&repo.slug(), Some(repo.branch.clone()))?;
-    let fetched = fetcher.fetch(&parsed)?;
+    let probed = fetcher.probe(&parsed);
+
+    // 探测到的最新 commit 与缓存一致：内容没变，复用扫描结果，只刷新时间戳。
+    if let Some(probe) = probed.as_ref() {
+        if cached
+            .as_ref()
+            .is_some_and(|cache| cache.commit_sha.as_deref() == Some(probe.commit_sha.as_str()))
+        {
+            if let Some(cache) = cached.take() {
+                write_cache(
+                    store,
+                    repo,
+                    &probe.branch,
+                    Some(&probe.commit_sha),
+                    &cache.skills,
+                );
+                return Ok(apply_installed_flags(store, repo, cache.skills, installed));
+            }
+        }
+    }
+
+    let fetched = match probed.as_ref() {
+        Some(probe) => fetcher
+            .fetch_at(&parsed, probe)
+            .or_else(|_| fetcher.fetch(&parsed))?,
+        None => fetcher.fetch(&parsed)?,
+    };
     let skills =
         build_from_dir_with_installed(store, fetched.dir.path(), repo, &fetched.branch, installed)?;
-    write_cache(store, repo, &fetched.branch, &skills);
+    write_cache(
+        store,
+        repo,
+        &fetched.branch,
+        fetched.commit_sha.as_deref(),
+        &skills,
+    );
     Ok(skills)
 }
 
@@ -769,6 +816,7 @@ mod tests {
                 Ok(crate::net::FetchedRepo {
                     dir,
                     branch: "main".into(),
+                    commit_sha: None,
                 })
             }
         }
@@ -814,6 +862,7 @@ mod tests {
                 Ok(crate::net::FetchedRepo {
                     dir,
                     branch: "main".into(),
+                    commit_sha: None,
                 })
             }
         }
@@ -836,5 +885,137 @@ mod tests {
         assert_eq!(report.repos.len(), 1);
         assert_eq!(report.installed_repos.len(), 1);
         assert_eq!(report.installed_repos[0].slug(), "iamddatm/skills");
+    }
+
+    struct ProbeFetcher {
+        fetch_calls: std::sync::atomic::AtomicUsize,
+        fetch_at_calls: std::sync::atomic::AtomicUsize,
+        probe_sha: std::sync::Mutex<Option<String>>,
+    }
+
+    impl ProbeFetcher {
+        fn new(probe_sha: Option<&str>) -> Self {
+            Self {
+                fetch_calls: std::sync::atomic::AtomicUsize::new(0),
+                fetch_at_calls: std::sync::atomic::AtomicUsize::new(0),
+                probe_sha: std::sync::Mutex::new(probe_sha.map(str::to_string)),
+            }
+        }
+
+        fn set_probe(&self, probe_sha: Option<&str>) {
+            *self.probe_sha.lock().unwrap() = probe_sha.map(str::to_string);
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.fetch_calls.load(std::sync::atomic::Ordering::SeqCst),
+                self.fetch_at_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl crate::net::RepoFetcher for ProbeFetcher {
+        fn fetch(&self, _repo: &crate::net::RepoRef) -> Result<crate::net::FetchedRepo, AppError> {
+            self.fetch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::net::FetchedRepo {
+                dir: skill_fixture(),
+                branch: "main".into(),
+                commit_sha: None,
+            })
+        }
+
+        fn probe(&self, _repo: &crate::net::RepoRef) -> Option<crate::net::ProbedRef> {
+            self.probe_sha
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|commit_sha| crate::net::ProbedRef {
+                    branch: "main".into(),
+                    commit_sha,
+                })
+        }
+
+        fn fetch_at(
+            &self,
+            _repo: &crate::net::RepoRef,
+            probed: &crate::net::ProbedRef,
+        ) -> Result<crate::net::FetchedRepo, AppError> {
+            self.fetch_at_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::net::FetchedRepo {
+                dir: skill_fixture(),
+                branch: probed.branch.clone(),
+                commit_sha: Some(probed.commit_sha.clone()),
+            })
+        }
+    }
+
+    fn skill_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pdf")).unwrap();
+        std::fs::write(
+            dir.path().join("pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: PDF 处理\n---\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn unchanged_commit_reuses_cache_even_when_forced() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path().join("store")).unwrap();
+        let fetcher = ProbeFetcher::new(Some("sha-one"));
+
+        // 首次：无缓存，按 commit 下载。
+        let first = discover_with_installed(&store, &fetcher, &[repo()], &[], true);
+        assert_eq!(first.skills.len(), 1);
+        assert_eq!(fetcher.counts(), (0, 1));
+
+        // 再次手动刷新：commit 未变，不再下载。
+        let second = discover_with_installed(&store, &fetcher, &[repo()], &[], true);
+        assert_eq!(second.skills.len(), 1);
+        assert_eq!(fetcher.counts(), (0, 1));
+
+        // commit 变化：重新下载。
+        fetcher.set_probe(Some("sha-two"));
+        let third = discover_with_installed(&store, &fetcher, &[repo()], &[], true);
+        assert_eq!(third.skills.len(), 1);
+        assert_eq!(fetcher.counts(), (0, 2));
+    }
+
+    #[test]
+    fn probe_failure_falls_back_to_full_download() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path().join("store")).unwrap();
+        let fetcher = ProbeFetcher::new(None);
+
+        let _ = discover_with_installed(&store, &fetcher, &[repo()], &[], true);
+        let _ = discover_with_installed(&store, &fetcher, &[repo()], &[], true);
+        // 探测不到 commit 就无法判断内容是否变化，只能沿用旧行为每次下载。
+        assert_eq!(fetcher.counts(), (2, 0));
+    }
+
+    #[test]
+    fn expired_cache_is_reused_when_probe_matches() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path().join("store")).unwrap();
+        let fetcher = ProbeFetcher::new(Some("sha-one"));
+
+        let _ = discover_with_installed(&store, &fetcher, &[repo()], &[], true);
+        assert_eq!(fetcher.counts(), (0, 1));
+
+        // 把缓存时间戳改到过期，模拟「过了 TTL 再打开发现页」。
+        let path = cache_path(&store, &repo());
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["fetchedAt"] = serde_json::json!(0);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let report = discover_with_installed(&store, &fetcher, &[repo()], &[], false);
+        assert_eq!(report.skills.len(), 1);
+        assert_eq!(fetcher.counts(), (0, 1));
     }
 }

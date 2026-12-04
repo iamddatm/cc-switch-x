@@ -4,6 +4,7 @@
 //! 测试通过 `RepoFetcher` trait 注入本地 fixture，不依赖真实网络。
 
 pub mod archive;
+pub mod git_ref;
 pub mod oss;
 pub mod webdav;
 
@@ -14,6 +15,9 @@ use tempfile::TempDir;
 
 /// 单个仓库归档的下载上限（与原版 cc-switch 一致）。
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 探测只读几 KB；超时设短一些，慢速代理不应拖住整个发现流程。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 全局出站代理。密码由调用方从 secrets 取出，不进设置文件。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,11 +244,30 @@ fn validate_branch(branch: &str) -> Result<(), AppError> {
 pub struct FetchedRepo {
     pub dir: TempDir,
     pub branch: String,
+    /// 按 commit 下载时记录的内容版本；按分支下载时为 None。
+    pub commit_sha: Option<String>,
+}
+
+/// 仓库目标分支的最新 commit，用于在下载整包前判断内容是否变化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbedRef {
+    pub branch: String,
+    pub commit_sha: String,
 }
 
 pub trait RepoFetcher {
     /// 下载并解压仓库归档；返回的临时目录必须活到比对/安装结束。
     fn fetch(&self, repo: &RepoRef) -> Result<FetchedRepo, AppError>;
+
+    /// 探测分支最新 commit。默认不探测，调用方回退到完整下载。
+    fn probe(&self, _repo: &RepoRef) -> Option<ProbedRef> {
+        None
+    }
+
+    /// 按探测到的 commit 下载；默认实现忽略 commit，回退到 `fetch`。
+    fn fetch_at(&self, repo: &RepoRef, _probed: &ProbedRef) -> Result<FetchedRepo, AppError> {
+        self.fetch(repo)
+    }
 }
 
 pub struct HttpFetcher {
@@ -276,6 +299,7 @@ impl RepoFetcher for HttpFetcher {
                     return Ok(FetchedRepo {
                         dir,
                         branch: branch.clone(),
+                        commit_sha: None,
                     })
                 }
                 Err(FetchFailure::NotFound) => continue,
@@ -287,6 +311,35 @@ impl RepoFetcher for HttpFetcher {
             repo.slug(),
             branches.join(" / ")
         )))
+    }
+
+    /// 用 Git Smart HTTP 的 `info/refs` 探测分支最新 commit：
+    /// 一次请求只有几 KB，避免为了判断「有没有变」而下载整个归档。
+    /// 任何失败都返回 None，由调用方无感回退到完整下载。
+    fn probe(&self, repo: &RepoRef) -> Option<ProbedRef> {
+        for branch in branch_candidates(repo) {
+            if let Some(commit_sha) = self.probe_branch(repo, &branch) {
+                return Some(ProbedRef { branch, commit_sha });
+            }
+        }
+        None
+    }
+
+    /// 按探测到的 commit 下载不可变归档，保证内容与探测结果一致；
+    /// 失败（仓库被删、网络中断）时回退到按分支下载。
+    fn fetch_at(&self, repo: &RepoRef, probed: &ProbedRef) -> Result<FetchedRepo, AppError> {
+        let url = format!(
+            "https://github.com/{}/{}/archive/{}.zip",
+            repo.owner, repo.name, probed.commit_sha
+        );
+        match self.download_archive(repo, &url, &probed.commit_sha) {
+            Ok(dir) => Ok(FetchedRepo {
+                dir,
+                branch: probed.branch.clone(),
+                commit_sha: Some(probed.commit_sha.clone()),
+            }),
+            Err(FetchFailure::NotFound) | Err(FetchFailure::Fatal(_)) => self.fetch(repo),
+        }
     }
 }
 
@@ -318,25 +371,35 @@ fn archive_url(repo: &RepoRef, branch: &str) -> String {
 impl HttpFetcher {
     fn fetch_branch(&self, repo: &RepoRef, branch: &str) -> Result<TempDir, FetchFailure> {
         let url = archive_url(repo, branch);
+        self.download_archive(repo, &url, branch)
+    }
+
+    /// 下载并解压归档；`label` 只用于错误信息（分支名或 commit SHA）。
+    fn download_archive(
+        &self,
+        repo: &RepoRef,
+        url: &str,
+        label: &str,
+    ) -> Result<TempDir, FetchFailure> {
         let response = self
             .client
-            .get(&url)
+            .get(url)
             .send()
-            .map_err(|error| FetchFailure::Fatal(network_error(repo, branch, &error)))?;
+            .map_err(|error| FetchFailure::Fatal(network_error(repo, label, &error)))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(FetchFailure::NotFound);
         }
         if !status.is_success() {
             return Err(FetchFailure::Fatal(AppError::Network(format!(
-                "{}@{branch} 返回 HTTP {status}",
+                "{}@{label} 返回 HTTP {status}",
                 repo.slug()
             ))));
         }
         if let Some(length) = response.content_length() {
             if length > MAX_ARCHIVE_BYTES {
                 return Err(FetchFailure::Fatal(AppError::Archive(format!(
-                    "{}@{branch} 归档大小 {length} 字节，超过上限 {MAX_ARCHIVE_BYTES}",
+                    "{}@{label} 归档大小 {length} 字节，超过上限 {MAX_ARCHIVE_BYTES}",
                     repo.slug()
                 ))));
             }
@@ -353,7 +416,7 @@ impl HttpFetcher {
         loop {
             let read = limited.read(&mut buffer).map_err(|error| {
                 FetchFailure::Fatal(AppError::Network(format!(
-                    "{}@{branch} 下载中断：{error}",
+                    "{}@{label} 下载中断：{error}",
                     repo.slug()
                 )))
             })?;
@@ -363,7 +426,7 @@ impl HttpFetcher {
             written += read as u64;
             if written > MAX_ARCHIVE_BYTES {
                 return Err(FetchFailure::Fatal(AppError::Archive(format!(
-                    "{}@{branch} 归档超过上限 {MAX_ARCHIVE_BYTES} 字节",
+                    "{}@{label} 归档超过上限 {MAX_ARCHIVE_BYTES} 字节",
                     repo.slug()
                 ))));
             }
@@ -386,6 +449,45 @@ impl HttpFetcher {
         )
         .map_err(FetchFailure::Fatal)?;
         Ok(dir)
+    }
+
+    /// 读取 `info/refs` 并找出目标分支的 SHA；任何异常都当作「探测失败」。
+    fn probe_branch(&self, repo: &RepoRef, branch: &str) -> Option<String> {
+        let url = format!(
+            "https://github.com/{}/{}.git/info/refs?service=git-upload-pack",
+            repo.owner, repo.name
+        );
+        let mut response = self
+            .client
+            .get(&url)
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let read = response.read(&mut chunk).ok()?;
+            if read == 0 {
+                return match git_ref::parse_branch_sha(&buf, branch, true) {
+                    git_ref::RefParse::Complete(sha) => Some(sha),
+                    _ => None,
+                };
+            }
+            let remaining = git_ref::MAX_REFS_BYTES.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..read.min(remaining)]);
+            match git_ref::parse_branch_sha(&buf, branch, false) {
+                git_ref::RefParse::Complete(sha) => return Some(sha),
+                git_ref::RefParse::Invalid => return None,
+                git_ref::RefParse::NeedMore if buf.len() >= git_ref::MAX_REFS_BYTES => {
+                    return None;
+                }
+                git_ref::RefParse::NeedMore => {}
+            }
+        }
     }
 }
 
@@ -494,5 +596,17 @@ mod tests {
             archive_url(&repo, "main"),
             "https://github.com/a/b/archive/refs/heads/main.zip"
         );
+    }
+
+    /// 真实网络验证：需要能访问 github.com，默认不跑。
+    #[test]
+    #[ignore = "需要访问 github.com"]
+    fn probes_real_repository_commit() {
+        let fetcher = HttpFetcher::new(None).unwrap();
+        let repo = parse_github_input("farion1231/cc-switch", Some("main".into())).unwrap();
+        let probed = fetcher.probe(&repo).expect("探测仓库最新 commit 失败");
+        assert_eq!(probed.branch, "main");
+        assert_eq!(probed.commit_sha.len(), 40);
+        assert!(probed.commit_sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 }

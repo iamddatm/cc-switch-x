@@ -1465,6 +1465,7 @@ mod tests {
             Ok(crate::net::FetchedRepo {
                 dir,
                 branch: "main".into(),
+                commit_sha: None,
             })
         }
     }

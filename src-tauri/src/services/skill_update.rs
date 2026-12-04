@@ -1058,6 +1058,7 @@ mod tests {
             Ok(crate::net::FetchedRepo {
                 dir,
                 branch: self.branch.clone(),
+                commit_sha: None,
             })
         }
     }
