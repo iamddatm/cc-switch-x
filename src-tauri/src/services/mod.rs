@@ -3,6 +3,7 @@ pub mod agent_versions;
 pub mod apply;
 pub mod assets;
 pub mod backup;
+pub mod cloud_accounts;
 pub mod cloud_backup;
 pub mod drift;
 pub mod git_sync;

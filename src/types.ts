@@ -115,6 +115,24 @@ export interface RestoreBackupReport {
 /** 云备份通道：两种通道的配置并存保存，同一时刻只启用一种。 */
 export type CloudProvider = "webdav" | "oss";
 
+/** 单个 WebDAV 账号的连接参数；密码只存在本机密钥文件里。 */
+export interface WebDavAccount {
+  id: string;
+  name: string;
+  baseUrl: string;
+  username: string;
+  remoteDir: string;
+}
+
+export interface WebDavAccountView extends WebDavAccount {
+  hasPassword: boolean;
+}
+
+export interface WebDavAccountInput extends WebDavAccount {
+  /** null = 保留该账号已保存的密码；空串 = 清除。 */
+  password: string | null;
+}
+
 export interface CloudBackupSettings {
   /** 通道是否启用（参与「远端备份方式」单选）。 */
   enabled: boolean;
@@ -126,7 +144,11 @@ export interface CloudBackupSettings {
   uploadDelayHours: number;
   /** 当前启用的通道。 */
   provider: CloudProvider;
-  // WebDAV
+  /** WebDAV 全部账号。 */
+  webdavAccounts: WebDavAccount[];
+  /** 当前使用的 WebDAV 账号 id。 */
+  activeWebdav: string | null;
+  // 当前账号的摊平字段：保留给只读单个连接的调用方。
   baseUrl: string;
   username: string;
   remoteDir: string;
@@ -138,15 +160,20 @@ export interface CloudBackupSettings {
 }
 
 export interface CloudSettingsView extends CloudBackupSettings {
+  webdavAccounts: WebDavAccountView[];
   hasPassword: boolean;
   hasOssSecret: boolean;
 }
 
-export type CloudSettingsInput = CloudBackupSettings & {
-  /** null = 保留已保存的密码；空串 = 清除。 */
+export type CloudSettingsInput = Omit<CloudBackupSettings, "webdavAccounts"> & {
+  /** 整表提交的账号列表；每个账号的密码语义见 WebDavAccountInput。 */
+  webdavAccounts: WebDavAccountInput[];
+  /** null = 保留当前账号已保存的密码；空串 = 清除。 */
   password: string | null;
   /** null = 保留已保存的 AccessKey Secret；空串 = 清除。 */
   ossAccessKeySecret: string | null;
+  /** 测试连接时从哪个账号取已保存密码；保存时忽略。 */
+  webdavAccountId?: string | null;
 };
 
 export type CloudTestInput = Pick<
@@ -156,12 +183,29 @@ export type CloudTestInput = Pick<
   | "username"
   | "password"
   | "remoteDir"
+  | "webdavAccountId"
   | "ossRegion"
   | "ossBucket"
   | "ossAccessKeyId"
   | "ossAccessKeySecret"
   | "ossPrefix"
 >;
+
+/** 账号导入预览：只含展示字段，不含密码。 */
+export interface WebDavAccountPreview {
+  name: string;
+  baseUrl: string;
+  username: string;
+  remoteDir: string;
+  hasPassword: boolean;
+}
+
+export interface WebDavAccountsPreview {
+  accounts: WebDavAccountPreview[];
+  activeWebdav: string | null;
+}
+
+export type WebDavImportMode = "merge" | "replace";
 
 export interface CloudRemoteStatus {
   exists: boolean;

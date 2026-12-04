@@ -1,13 +1,16 @@
 //! 云备份设置与远端操作命令。网络任务放阻塞线程，避免卡住 UI。
 
 use crate::error::AppError;
+use crate::services::cloud_accounts::{self, ImportMode, WebDavAccountsPreview};
 use crate::services::cloud_backup::{self, CloudRestoreReport, CloudStatus};
 use crate::services::settings::{
-    cloud_view, set_cloud_settings_at, CloudSettingsInput, CloudSettingsView,
+    cloud_view, set_active_webdav_account_at, set_cloud_settings_at, CloudSettingsInput,
+    CloudSettingsView,
 };
 use crate::settings as settings_file;
 use crate::state::AppState;
 use crate::store::secrets::secrets_path;
+use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// 恢复下载进度事件名；载荷为 `{ received, total }`（字节，未知时 total 为 0）。
@@ -67,6 +70,102 @@ pub fn set_cloud_settings(
     // 唤醒自动同步工作线程，让它按新的开关与延迟重新计时。
     crate::change_signal::notify();
     Ok(view)
+}
+
+/// 切换当前 WebDAV 账号；远端变了就作废旧同步基线。
+#[tauri::command]
+pub fn set_active_webdav_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<CloudSettingsView, AppError> {
+    let (updated, secrets, connection_changed) = set_active_webdav_account_at(
+        &settings_file::settings_path()?,
+        &secrets_path(state.store.root()),
+        &account_id,
+    )?;
+    if connection_changed {
+        state.bump_cloud_connection_epoch();
+        cloud_backup::reset_runtime_status(&state.store)?;
+    }
+    let mut current = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::InvalidInput("settings 锁失败".into()))?;
+    *current = updated;
+    let mut current_secrets = state
+        .secrets
+        .lock()
+        .map_err(|_| AppError::InvalidInput("secrets 锁失败".into()))?;
+    *current_secrets = secrets;
+    let view = cloud_view(&current, &current_secrets);
+    crate::change_signal::notify();
+    Ok(view)
+}
+
+/// 把全部 WebDAV 账号（含密码）用口令加密导出到指定文件。
+#[tauri::command]
+pub async fn export_webdav_accounts(
+    app: AppHandle,
+    path: String,
+    passphrase: String,
+) -> Result<usize, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        cloud_accounts::export_to_file(
+            &settings_file::settings_path()?,
+            &secrets_path(state.store.root()),
+            Path::new(&path),
+            &passphrase,
+        )
+    })
+    .await
+}
+
+/// 解密账号文件并返回预览（不含密码），供界面在合并/替换前确认内容。
+#[tauri::command]
+pub async fn preview_webdav_accounts_import(
+    path: String,
+    passphrase: String,
+) -> Result<WebDavAccountsPreview, AppError> {
+    run_blocking(move || cloud_accounts::preview_import_file(Path::new(&path), &passphrase)).await
+}
+
+/// 按用户选择的策略导入账号文件，并落盘设置与密钥。
+#[tauri::command]
+pub async fn import_webdav_accounts(
+    app: AppHandle,
+    path: String,
+    passphrase: String,
+    mode: ImportMode,
+) -> Result<CloudSettingsView, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let (updated, secrets, connection_changed) = cloud_accounts::import_from_file(
+            &settings_file::settings_path()?,
+            &secrets_path(state.store.root()),
+            Path::new(&path),
+            &passphrase,
+            mode,
+        )?;
+        if connection_changed {
+            state.bump_cloud_connection_epoch();
+            cloud_backup::reset_runtime_status(&state.store)?;
+        }
+        let mut current = state
+            .settings
+            .lock()
+            .map_err(|_| AppError::InvalidInput("settings 锁失败".into()))?;
+        *current = updated;
+        let mut current_secrets = state
+            .secrets
+            .lock()
+            .map_err(|_| AppError::InvalidInput("secrets 锁失败".into()))?;
+        *current_secrets = secrets;
+        let view = cloud_view(&current, &current_secrets);
+        crate::change_signal::notify();
+        Ok(view)
+    })
+    .await
 }
 
 #[tauri::command]

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { beforeEach, expect, test, vi } from "vitest";
 import { BackupsPanel } from "../panels/BackupsPanel";
 import { api } from "../lib/api";
@@ -23,6 +24,11 @@ vi.mock("@tauri-apps/api/event", () => ({
   ),
 }));
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
+  save: vi.fn(),
+}));
+
 vi.mock("../lib/api", () => ({
   api: {
     listBackupSnapshots: vi.fn(),
@@ -39,6 +45,10 @@ vi.mock("../lib/api", () => ({
     getCloudStatus: vi.fn(),
     getCloudStatusCached: vi.fn(),
     setCloudSettings: vi.fn(),
+    setActiveWebdavAccount: vi.fn(),
+    exportWebdavAccounts: vi.fn(),
+    previewWebdavAccountsImport: vi.fn(),
+    importWebdavAccounts: vi.fn(),
     testCloudConnection: vi.fn(),
     cloudUploadNow: vi.fn(),
     cloudRestoreLatest: vi.fn(),
@@ -100,12 +110,23 @@ const commit = {
   timestamp: Date.now() - 120_000,
 };
 
+const webdavAccountView = {
+  id: "acc-a",
+  name: "坚果云 A",
+  baseUrl: "https://dav.example.com/dav",
+  username: "me",
+  remoteDir: "ccswitchx",
+  hasPassword: true,
+};
+
 const cloudView: CloudSettingsView = {
   enabled: false,
   autoUpload: false,
   autoDownload: false,
   uploadDelayHours: 1,
   provider: "webdav",
+  webdavAccounts: [webdavAccountView],
+  activeWebdav: "acc-a",
   baseUrl: "https://dav.example.com/dav",
   username: "me",
   remoteDir: "ccswitchx",
@@ -168,6 +189,21 @@ function mockBase(git: GitStatus = healthyGit) {
     fromCache: true,
   });
   vi.mocked(api.setCloudSettings).mockResolvedValue(cloudView);
+  vi.mocked(api.setActiveWebdavAccount).mockResolvedValue(cloudView);
+  vi.mocked(api.exportWebdavAccounts).mockResolvedValue(1);
+  vi.mocked(api.previewWebdavAccountsImport).mockResolvedValue({
+    accounts: [
+      {
+        name: "坚果云 B",
+        baseUrl: "https://dav-b.example.com/dav",
+        username: "me-b",
+        remoteDir: "ccswitchx",
+        hasPassword: true,
+      },
+    ],
+    activeWebdav: null,
+  });
+  vi.mocked(api.importWebdavAccounts).mockResolvedValue(cloudView);
   vi.mocked(api.testCloudConnection).mockResolvedValue(42);
   vi.mocked(api.cloudUploadNow).mockResolvedValue(cloudStatus);
   vi.mocked(api.cloudRestoreLatest).mockResolvedValue({
@@ -203,6 +239,8 @@ function mockBase(git: GitStatus = healthyGit) {
       autoDownload: false,
       uploadDelayHours: 1,
       provider: "webdav",
+      webdavAccounts: [],
+      activeWebdav: null,
       baseUrl: "",
       username: "",
       remoteDir: "ccswitchx",
@@ -242,10 +280,22 @@ function cloudInput(
     autoUpload: false,
     autoDownload: false,
     uploadDelayHours: 1,
+    webdavAccounts: [
+      {
+        id: webdavAccountView.id,
+        name: webdavAccountView.name,
+        baseUrl: webdavAccountView.baseUrl,
+        username: webdavAccountView.username,
+        remoteDir: webdavAccountView.remoteDir,
+        password: null,
+      },
+    ],
+    activeWebdav: webdavAccountView.id,
     baseUrl: cloudView.baseUrl,
     username: cloudView.username,
     password: null,
     remoteDir: cloudView.remoteDir,
+    webdavAccountId: null,
     ossRegion: "",
     ossBucket: "",
     ossAccessKeyId: "",
@@ -310,7 +360,9 @@ test("renames and deletes with confirmation", async () => {
     ),
   );
 
-  fireEvent.click(screen.getByRole("button", { name: "删除" }));
+  const snapshotRow = screen.getByText(snapshot.name).closest("div")
+    ?.parentElement as HTMLElement;
+  fireEvent.click(within(snapshotRow).getByRole("button", { name: "删除" }));
   const dialog = await screen.findByRole("alertdialog", { name: "删除快照？" });
   fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
   await waitFor(() =>
@@ -833,6 +885,151 @@ test("saves and enables the aliyun oss channel", async () => {
   );
 });
 
+function webdavSection(): HTMLElement {
+  const heading = screen.getByText("云备份（WebDAV）", { selector: "h3" });
+  return heading.closest("section") as HTMLElement;
+}
+
+const twoAccountsView: CloudSettingsView = {
+  ...cloudView,
+  webdavAccounts: [
+    webdavAccountView,
+    {
+      id: "acc-b",
+      name: "坚果云 B",
+      baseUrl: "https://dav-b.example.com/dav",
+      username: "me-b",
+      remoteDir: "ccswitchx",
+      hasPassword: true,
+    },
+  ],
+  activeWebdav: "acc-a",
+};
+
+test("switches the active webdav account from the selector", async () => {
+  vi.mocked(api.getCloudSettings).mockResolvedValue(twoAccountsView);
+  render(<BackupsPanel />);
+  await screen.findByText("云备份（WebDAV）");
+
+  fireEvent.change(screen.getByLabelText("当前账号"), {
+    target: { value: "acc-b" },
+  });
+  await waitFor(() =>
+    expect(api.setActiveWebdavAccount).toHaveBeenCalledWith("acc-b"),
+  );
+});
+
+test("adds a webdav account and saves the whole list", async () => {
+  render(<BackupsPanel />);
+  await screen.findByText("云备份（WebDAV）");
+
+  fireEvent.click(within(webdavSection()).getByRole("button", { name: "新增" }));
+  fireEvent.change(screen.getByLabelText("账号名称"), {
+    target: { value: "坚果云 B" },
+  });
+  fireEvent.change(screen.getByLabelText("WebDAV 地址"), {
+    target: { value: "https://dav-b.example.com/dav" },
+  });
+  fireEvent.change(screen.getByLabelText("用户名"), {
+    target: { value: "me-b" },
+  });
+  fireEvent.change(screen.getByLabelText("密码"), {
+    target: { value: "pw-b" },
+  });
+  fireEvent.click(
+    within(webdavSection()).getByRole("button", { name: "保存配置" }),
+  );
+
+  await waitFor(() => expect(api.setCloudSettings).toHaveBeenCalled());
+  const input = vi.mocked(api.setCloudSettings).mock.calls[0][0];
+  expect(input.webdavAccounts).toHaveLength(2);
+  expect(input.webdavAccounts[1]).toMatchObject({
+    name: "坚果云 B",
+    baseUrl: "https://dav-b.example.com/dav",
+    username: "me-b",
+    password: "pw-b",
+  });
+  expect(input.activeWebdav).toBe(input.webdavAccounts[1].id);
+});
+
+test("deletes the active webdav account after confirmation", async () => {
+  vi.mocked(api.getCloudSettings).mockResolvedValue(twoAccountsView);
+  render(<BackupsPanel />);
+  await screen.findByText("云备份（WebDAV）");
+
+  fireEvent.click(within(webdavSection()).getByRole("button", { name: "删除" }));
+  const dialog = await screen.findByRole("alertdialog", {
+    name: "删除 WebDAV 账号？",
+  });
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
+  fireEvent.click(
+    within(webdavSection()).getByRole("button", { name: "保存配置" }),
+  );
+
+  await waitFor(() => expect(api.setCloudSettings).toHaveBeenCalled());
+  const input = vi.mocked(api.setCloudSettings).mock.calls[0][0];
+  expect(input.webdavAccounts).toHaveLength(1);
+  expect(input.webdavAccounts[0].id).toBe("acc-b");
+  expect(input.activeWebdav).toBe("acc-b");
+});
+
+test("exports accounts after a passphrase is confirmed", async () => {
+  vi.mocked(save).mockResolvedValue("C:/tmp/accounts.json");
+  render(<BackupsPanel />);
+  await screen.findByText("云备份（WebDAV）");
+
+  fireEvent.click(within(webdavSection()).getByRole("button", { name: "导出" }));
+  const dialog = await screen.findByRole("dialog", {
+    name: "导出 WebDAV 账号",
+  });
+  fireEvent.change(within(dialog).getByLabelText("加密口令"), {
+    target: { value: "correct horse" },
+  });
+  fireEvent.change(within(dialog).getByLabelText("确认口令"), {
+    target: { value: "correct horse" },
+  });
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "选择位置并导出" }),
+  );
+
+  await waitFor(() =>
+    expect(api.exportWebdavAccounts).toHaveBeenCalledWith(
+      "C:/tmp/accounts.json",
+      "correct horse",
+    ),
+  );
+});
+
+test("previews and merges imported accounts", async () => {
+  vi.mocked(open).mockResolvedValue("C:/tmp/accounts.json");
+  render(<BackupsPanel />);
+  await screen.findByText("云备份（WebDAV）");
+
+  fireEvent.click(within(webdavSection()).getByRole("button", { name: "导入" }));
+  const dialog = await screen.findByRole("dialog", {
+    name: "导入 WebDAV 账号",
+  });
+  fireEvent.change(within(dialog).getByLabelText("口令"), {
+    target: { value: "correct horse" },
+  });
+  fireEvent.click(within(dialog).getByRole("button", { name: "解密预览" }));
+
+  await waitFor(() =>
+    expect(api.previewWebdavAccountsImport).toHaveBeenCalledWith(
+      "C:/tmp/accounts.json",
+      "correct horse",
+    ),
+  );
+  fireEvent.click(await within(dialog).findByRole("button", { name: "合并导入" }));
+  await waitFor(() =>
+    expect(api.importWebdavAccounts).toHaveBeenCalledWith(
+      "C:/tmp/accounts.json",
+      "correct horse",
+      "merge",
+    ),
+  );
+});
+
 test("disables cloud actions without config", async () => {
   vi.mocked(api.getCloudSettings).mockResolvedValue({
     enabled: false,
@@ -840,6 +1037,8 @@ test("disables cloud actions without config", async () => {
     autoDownload: false,
     uploadDelayHours: 1,
     provider: "webdav",
+    webdavAccounts: [],
+    activeWebdav: null,
     baseUrl: "",
     username: "",
     remoteDir: "ccswitchx",

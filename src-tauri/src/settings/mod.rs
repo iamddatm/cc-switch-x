@@ -100,6 +100,23 @@ pub enum CloudProvider {
     Oss,
 }
 
+/// 一个 WebDAV 账号：连接参数存设置文件，密码只存 secrets.local.json。
+/// `id` 是稳定标识，同时用作该账号的密钥键名，只允许 `[A-Za-z0-9._-]`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavAccount {
+    pub id: String,
+    /// 显示名；为空时界面用「用户名 @ 主机」兜底。
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default = "default_cloud_remote_dir")]
+    pub remote_dir: String,
+}
+
 /// 云备份：远端只保留一份最新状态包；与 Git 自动同步互斥，密码单独放在 secrets.local.json。
 /// WebDAV 与阿里云 OSS 的配置并存保存，`provider` 决定当前启用哪一种。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +139,13 @@ pub struct CloudBackupSettings {
     #[serde(default)]
     pub provider: CloudProvider,
     // ── WebDAV ──
+    /// WebDAV 全套账号；密码按账号 id 存在 secrets.local.json。
+    #[serde(default)]
+    pub webdav_accounts: Vec<WebDavAccount>,
+    /// 当前使用的 WebDAV 账号 id；为空或找不到时回退到第一个账号。
+    #[serde(default)]
+    pub active_webdav: Option<String>,
+    // 旧版单账号字段：只在 `webdav_accounts` 为空时回退使用（见 effective_webdav_accounts）。
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
@@ -147,6 +171,8 @@ impl Default for CloudBackupSettings {
             auto_download: false,
             upload_delay_hours: default_upload_delay_hours(),
             provider: CloudProvider::default(),
+            webdav_accounts: Vec::new(),
+            active_webdav: None,
             base_url: String::new(),
             username: String::new(),
             remote_dir: default_cloud_remote_dir(),
@@ -158,8 +184,66 @@ impl Default for CloudBackupSettings {
     }
 }
 
-fn default_cloud_remote_dir() -> String {
+pub(crate) fn default_cloud_remote_dir() -> String {
     "ccswitchx".to_string()
+}
+
+/// 旧版单账号配置迁移后的账号 id。使用它时密码仍读旧密钥位置，升级后无需重新输入。
+pub const LEGACY_WEBDAV_ACCOUNT_ID: &str = "default";
+/// WebDAV 账号数量上限：下拉与导入都要有界，防止异常文件把界面撑爆。
+pub const MAX_WEBDAV_ACCOUNTS: usize = 50;
+
+/// 有效 WebDAV 账号列表：新字段非空时直接使用；否则把旧单账号字段摊成一个账号。
+/// 旧设置文件没有 `webdavAccounts`，读设置时不能丢配置，所以迁移放在读取侧而不是落盘时。
+pub fn effective_webdav_accounts(cloud: &CloudBackupSettings) -> Vec<WebDavAccount> {
+    if !cloud.webdav_accounts.is_empty() {
+        return cloud.webdav_accounts.clone();
+    }
+    if cloud.base_url.trim().is_empty() {
+        return Vec::new();
+    }
+    vec![WebDavAccount {
+        id: LEGACY_WEBDAV_ACCOUNT_ID.to_string(),
+        name: "默认账号".to_string(),
+        base_url: cloud.base_url.clone(),
+        username: cloud.username.clone(),
+        remote_dir: cloud.remote_dir.clone(),
+    }]
+}
+
+/// 当前账号：`active_webdav` 命中就用它，否则回退到第一个账号。
+pub fn active_webdav_account(cloud: &CloudBackupSettings) -> Option<WebDavAccount> {
+    let accounts = effective_webdav_accounts(cloud);
+    cloud
+        .active_webdav
+        .as_ref()
+        .and_then(|id| accounts.iter().find(|account| &account.id == id).cloned())
+        .or_else(|| accounts.first().cloned())
+}
+
+/// 把当前账号摊平回旧字段：只认单账号的同步流水线仍通过 `base_url` 等字段取连接参数。
+pub fn flatten_active_webdav_account(cloud: &mut CloudBackupSettings) {
+    if let Some(account) = active_webdav_account(cloud) {
+        cloud.base_url = account.base_url;
+        cloud.username = account.username;
+        cloud.remote_dir = account.remote_dir;
+    }
+}
+
+/// 账号 id 直接参与密钥键名，不能含点以外的分隔符；长度与资产 id 保持同一上限。
+pub fn validate_webdav_account_id(raw: &str) -> Result<(), AppError> {
+    let valid = !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(AppError::InvalidInput(format!(
+            "WebDAV 账号 id 只能包含字母、数字、`.`、`_`、`-`，且不超过 128 字符：{raw}"
+        )))
+    }
 }
 
 pub(crate) fn default_upload_delay_hours() -> u32 {
@@ -676,6 +760,76 @@ mod tests {
         assert_eq!(loaded.cloud.base_url, "");
         assert_eq!(loaded.cloud.username, "");
         assert_eq!(loaded.cloud.remote_dir, "ccswitchx");
+    }
+
+    #[test]
+    fn legacy_single_webdav_account_is_read_as_a_migrated_account() {
+        let cloud = CloudBackupSettings {
+            base_url: "https://dav.example.com/dav".into(),
+            username: "me".into(),
+            remote_dir: "backups".into(),
+            ..CloudBackupSettings::default()
+        };
+        let accounts = effective_webdav_accounts(&cloud);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, LEGACY_WEBDAV_ACCOUNT_ID);
+        assert_eq!(accounts[0].remote_dir, "backups");
+        assert_eq!(active_webdav_account(&cloud).unwrap().username, "me");
+    }
+
+    #[test]
+    fn explicit_accounts_win_over_legacy_fields() {
+        let cloud = CloudBackupSettings {
+            webdav_accounts: vec![WebDavAccount {
+                id: "b".into(),
+                name: "B".into(),
+                base_url: "https://b.example.com/dav".into(),
+                username: "b".into(),
+                remote_dir: "ccswitchx".into(),
+            }],
+            active_webdav: Some("b".into()),
+            base_url: "https://legacy.example.com/dav".into(),
+            username: "legacy".into(),
+            ..CloudBackupSettings::default()
+        };
+        let active = active_webdav_account(&cloud).unwrap();
+        assert_eq!(active.id, "b");
+        assert_eq!(active.base_url, "https://b.example.com/dav");
+    }
+
+    #[test]
+    fn unknown_active_account_falls_back_to_the_first_one() {
+        let cloud = CloudBackupSettings {
+            webdav_accounts: vec![
+                WebDavAccount {
+                    id: "a".into(),
+                    name: String::new(),
+                    base_url: "https://a.example.com/dav".into(),
+                    username: "a".into(),
+                    remote_dir: "ccswitchx".into(),
+                },
+                WebDavAccount {
+                    id: "b".into(),
+                    name: String::new(),
+                    base_url: "https://b.example.com/dav".into(),
+                    username: "b".into(),
+                    remote_dir: "ccswitchx".into(),
+                },
+            ],
+            active_webdav: Some("missing".into()),
+            ..CloudBackupSettings::default()
+        };
+        assert_eq!(active_webdav_account(&cloud).unwrap().id, "a");
+    }
+
+    #[test]
+    fn webdav_account_ids_are_restricted_to_safe_characters() {
+        for ok in ["a", "acct-1", "team_a.b"] {
+            assert!(validate_webdav_account_id(ok).is_ok(), "{ok} 应当合法");
+        }
+        for bad in ["", "a b", "a/b", "a\\b", &"x".repeat(129)] {
+            assert!(validate_webdav_account_id(bad).is_err(), "{bad} 应当被拒绝");
+        }
     }
 
     #[test]

@@ -29,6 +29,9 @@ import type {
   CloudSettingsView,
   GitCommit,
   SnapshotKind,
+  WebDavAccountInput,
+  WebDavAccountsPreview,
+  WebDavImportMode,
 } from "../types";
 
 const INTERVALS = [0, 6, 12, 24, 48, 168];
@@ -358,6 +361,19 @@ export function BackupsPanel() {
     }
   };
 
+  /** 把已保存的账号视图转成保存输入：密码传 null 表示保持不变。 */
+  const savedAccountsInput = (
+    view: CloudSettingsView | null,
+  ): WebDavAccountInput[] =>
+    (view?.webdavAccounts ?? []).map((account) => ({
+      id: account.id,
+      name: account.name,
+      baseUrl: account.baseUrl,
+      username: account.username,
+      remoteDir: account.remoteDir,
+      password: null,
+    }));
+
   /** 把表单草稿与当前已保存的开关拼成完整输入；两个通道的字段一起传，避免清掉另一边。 */
   const buildCloudInput = (
     draft: CloudDraft,
@@ -368,10 +384,14 @@ export function BackupsPanel() {
     autoUpload: cloud?.autoUpload ?? false,
     autoDownload: cloud?.autoDownload ?? false,
     uploadDelayHours: cloud?.uploadDelayHours ?? 1,
+    webdavAccounts: draft.webdavAccounts,
+    activeWebdav: draft.activeWebdav,
     baseUrl: draft.baseUrl.trim(),
     username: draft.username.trim(),
     password: draft.password,
     remoteDir: draft.remoteDir.trim(),
+    // 保存时不需要指定账号 id；保持字段存在，让保存与策略切换的输入形状一致。
+    webdavAccountId: null,
     ossRegion: draft.ossRegion.trim(),
     ossBucket: draft.ossBucket.trim(),
     ossAccessKeyId: draft.ossAccessKeyId.trim(),
@@ -399,6 +419,8 @@ export function BackupsPanel() {
   const toggleCloudAuto = (patch: CloudAutoPatch) => {
     if (!cloud || !cloud.enabled) return;
     const connection = {
+      webdavAccounts: savedAccountsInput(cloud),
+      activeWebdav: cloud.activeWebdav,
       baseUrl: cloud.baseUrl,
       username: cloud.username,
       remoteDir: cloud.remoteDir,
@@ -416,6 +438,7 @@ export function BackupsPanel() {
         autoDownload: patch.autoDownload ?? cloud.autoDownload,
         uploadDelayHours: patch.uploadDelayHours ?? cloud.uploadDelayHours,
         password: null,
+        webdavAccountId: null,
         ossAccessKeySecret: null,
       }),
     );
@@ -433,10 +456,13 @@ export function BackupsPanel() {
           autoUpload: enabled ? cloud.autoUpload : false,
           autoDownload: enabled ? cloud.autoDownload : false,
           uploadDelayHours: cloud.uploadDelayHours,
+          webdavAccounts: savedAccountsInput(cloud),
+          activeWebdav: cloud.activeWebdav,
           baseUrl: cloud.baseUrl,
           username: cloud.username,
           password: null,
           remoteDir: cloud.remoteDir,
+          webdavAccountId: null,
           ossRegion: cloud.ossRegion,
           ossBucket: cloud.ossBucket,
           ossAccessKeyId: cloud.ossAccessKeyId,
@@ -451,6 +477,47 @@ export function BackupsPanel() {
     );
   };
 
+  /** 下拉切换账号：没有未保存修改时立即生效，切换本身就会换远端。 */
+  const switchWebdavAccount = async (accountId: string) => {
+    setNotice(null);
+    try {
+      return await run("cloud-account-switch", () =>
+        api.setActiveWebdavAccount(accountId),
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  // 导出只读设置，不联网；不用 run() 触发整面板刷新，避免离线时顺带探测云端。
+  const exportWebdavAccounts = async (path: string, passphrase: string) => {
+    setNotice(null);
+    const count = await api.exportWebdavAccounts(path, passphrase);
+    setNotice(`已导出 ${count} 个 WebDAV 账号`);
+    return count;
+  };
+
+  const previewWebdavImport = (
+    path: string,
+    passphrase: string,
+  ): Promise<WebDavAccountsPreview> =>
+    api.previewWebdavAccountsImport(path, passphrase);
+
+  const importWebdavAccounts = async (
+    path: string,
+    passphrase: string,
+    mode: WebDavImportMode,
+  ) => {
+    setNotice(null);
+    const saved = await run("cloud-import", () =>
+      api.importWebdavAccounts(path, passphrase, mode),
+    );
+    setNotice(
+      mode === "merge" ? "已合并导入 WebDAV 账号" : "已替换全部 WebDAV 账号",
+    );
+    return saved;
+  };
+
   const testCloud = async (draft: CloudDraft, provider: CloudProvider) => {
     setNotice(null);
     try {
@@ -461,6 +528,7 @@ export function BackupsPanel() {
           username: draft.username.trim(),
           password: draft.password,
           remoteDir: draft.remoteDir.trim(),
+          webdavAccountId: draft.webdavAccountId,
           ossRegion: draft.ossRegion.trim(),
           ossBucket: draft.ossBucket.trim(),
           ossAccessKeyId: draft.ossAccessKeyId.trim(),
@@ -604,6 +672,10 @@ export function BackupsPanel() {
               onRefreshStatus={() => void refreshCloudStatus()}
               onTest={(draft, provider) => void testCloud(draft, provider)}
               onSave={saveCloud}
+              onSwitchAccount={switchWebdavAccount}
+              onExportAccounts={exportWebdavAccounts}
+              onPreviewImport={previewWebdavImport}
+              onImportAccounts={importWebdavAccounts}
               onToggleChannel={toggleChannel}
               onToggleAuto={toggleCloudAuto}
               onUpload={() => void uploadCloud()}

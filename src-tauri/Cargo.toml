@@ -21,6 +21,12 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 # 阿里云 OSS 走 S3 兼容接口，需要 HMAC-SHA256 计算 SigV4 签名
 hmac = "0.12"
+# WebDAV 账号导出：口令派生密钥（Argon2id）+ 对称加密（AES-256-GCM）
+argon2 = "0.5"
+aes-gcm = "0.10"
+base64 = "0.22"
+# 导出文件的盐与 nonce 必须是密码学安全随机数
+getrandom = "0.2"
 thiserror = "2"
 dirs = "6"
 chrono = { version = "0.4", features = ["serde"] }

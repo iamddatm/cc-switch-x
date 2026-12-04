@@ -4,7 +4,9 @@ use crate::error::AppError;
 use crate::net::{parse_github_input, webdav, ProxyConfig};
 use crate::services::skill_discovery::{installed_metas, suggested_repos};
 use crate::settings::{
-    self, effective_skill_repos, AppSettings, BackupSettings, CloudProvider, SkillRepo, Theme,
+    self, active_webdav_account, effective_skill_repos, effective_webdav_accounts,
+    validate_webdav_account_id, AppSettings, BackupSettings, CloudProvider, SkillRepo, Theme,
+    WebDavAccount,
 };
 use crate::store::secrets::Secrets;
 use crate::store::Store;
@@ -144,6 +146,18 @@ pub fn set_proxy_at(
     Ok((current, secrets))
 }
 
+/// 单个 WebDAV 账号的前端视图：密码不返回，只告诉界面是否已保存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavAccountView {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub username: String,
+    pub remote_dir: String,
+    pub has_password: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudSettingsView {
@@ -157,6 +171,11 @@ pub struct CloudSettingsView {
     pub upload_delay_hours: u32,
     /// 当前启用的通道。
     pub provider: CloudProvider,
+    /// WebDAV 全部账号。
+    pub webdav_accounts: Vec<WebDavAccountView>,
+    /// 当前使用的 WebDAV 账号 id。
+    pub active_webdav: Option<String>,
+    // 当前账号的摊平字段：保留给只读单个连接的调用方。
     pub base_url: String,
     pub username: String,
     pub remote_dir: String,
@@ -168,7 +187,26 @@ pub struct CloudSettingsView {
     pub has_oss_secret: bool,
 }
 
+/// 保存时提交的单个 WebDAV 账号。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavAccountInput {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub remote_dir: String,
+    /// None = 保留该账号已保存的密码；空串 = 清除；Some(v) = 覆盖。
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
 /// 云备份保存 / 测试连接的输入：两个通道的配置一起传，切换标签页不会丢掉另一边的已存配置。
+/// `webdav_accounts` 非空时按整表保存；为空时回退到旧版单账号字段（兼容旧调用方与测试）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudSettingsInput {
@@ -182,15 +220,25 @@ pub struct CloudSettingsInput {
     pub auto_download: bool,
     #[serde(default = "default_upload_delay_hours")]
     pub upload_delay_hours: u32,
+    /// WebDAV 完整账号列表；每个账号的密码语义见 [`WebDavAccountInput`]。
+    #[serde(default)]
+    pub webdav_accounts: Vec<WebDavAccountInput>,
+    /// 当前要使用的账号 id；为空或无效时取列表第一个。
+    #[serde(default)]
+    pub active_webdav: Option<String>,
+    /// 旧版单账号字段；仅在 `webdav_accounts` 为空时使用。
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     pub username: String,
-    /// None = 保留已保存的密码；空串 = 清除。
+    /// 旧版单账号密码；None = 保留；空串 = 清除。
     #[serde(default)]
     pub password: Option<String>,
     #[serde(default)]
     pub remote_dir: String,
+    /// 测试连接时告诉后端去哪个账号取已保存密码；保存时忽略。
+    #[serde(default)]
+    pub webdav_account_id: Option<String>,
     #[serde(default)]
     pub oss_region: String,
     #[serde(default)]
@@ -208,9 +256,21 @@ fn default_upload_delay_hours() -> u32 {
     settings::default_upload_delay_hours()
 }
 
+/// 旧版单账号密码的位置；迁移后的 `default` 账号继续沿用，避免升级后要求重输密码。
 pub fn cloud_secret_ref() -> SecretRef {
     SecretRef {
         scope: CLOUD_SECRET_SCOPE.into(),
+        key: CLOUD_SECRET_KEY.into(),
+    }
+}
+
+/// 每个 WebDAV 账号的密码位置：`cloud.webdav.<账号 id>` -> `password`。
+pub fn webdav_secret_ref(account_id: &str) -> SecretRef {
+    if account_id == settings::LEGACY_WEBDAV_ACCOUNT_ID {
+        return cloud_secret_ref();
+    }
+    SecretRef {
+        scope: format!("{CLOUD_SECRET_SCOPE}.{account_id}"),
         key: CLOUD_SECRET_KEY.into(),
     }
 }
@@ -223,18 +283,40 @@ pub fn oss_secret_ref() -> SecretRef {
 }
 
 pub fn cloud_view(settings: &AppSettings, secrets: &Secrets) -> CloudSettingsView {
+    let accounts: Vec<WebDavAccountView> = effective_webdav_accounts(&settings.cloud)
+        .into_iter()
+        .map(|account| WebDavAccountView {
+            has_password: secrets
+                .get(&webdav_secret_ref(&account.id))
+                .is_some_and(|value| !value.is_empty()),
+            id: account.id,
+            name: account.name,
+            base_url: account.base_url,
+            username: account.username,
+            remote_dir: account.remote_dir,
+        })
+        .collect();
+    let active = active_webdav_account(&settings.cloud);
+    let active_id = active.as_ref().map(|account| account.id.clone());
+    let has_password = active_id
+        .as_deref()
+        .and_then(|id| secrets.get(&webdav_secret_ref(id)))
+        .is_some_and(|value| !value.is_empty());
     CloudSettingsView {
         enabled: settings.cloud.enabled,
         auto_upload: settings.cloud.auto_upload,
         auto_download: settings.cloud.auto_download,
         upload_delay_hours: settings.cloud.upload_delay_hours,
         provider: settings.cloud.provider,
-        base_url: settings.cloud.base_url.clone(),
-        username: settings.cloud.username.clone(),
-        remote_dir: settings.cloud.remote_dir.clone(),
-        has_password: secrets
-            .get(&cloud_secret_ref())
-            .is_some_and(|value| !value.is_empty()),
+        webdav_accounts: accounts,
+        active_webdav: active_id,
+        base_url: active.as_ref().map(|account| account.base_url.clone()).unwrap_or_default(),
+        username: active.as_ref().map(|account| account.username.clone()).unwrap_or_default(),
+        remote_dir: active
+            .as_ref()
+            .map(|account| account.remote_dir.clone())
+            .unwrap_or_else(|| settings.cloud.remote_dir.clone()),
+        has_password,
         oss_region: settings.cloud.oss_region.clone(),
         oss_bucket: settings.cloud.oss_bucket.clone(),
         oss_access_key_id: settings.cloud.oss_access_key_id.clone(),
@@ -245,9 +327,58 @@ pub fn cloud_view(settings: &AppSettings, secrets: &Secrets) -> CloudSettingsVie
     }
 }
 
+/// 每个账号的连接指纹（不含显示名），用于判断当前通道的远端是否变化。
+fn webdav_connection_key(
+    account: Option<&WebDavAccount>,
+    password: Option<&str>,
+) -> Option<(String, String, String, String, Option<String>)> {
+    account.map(|account| {
+        (
+            account.id.clone(),
+            account.base_url.clone(),
+            account.username.clone(),
+            account.remote_dir.clone(),
+            password.map(str::to_string),
+        )
+    })
+}
+
+/// 把表单提交的账号校验成可落盘的 canonical 账号，并解析密码的最终值。
+fn prepare_webdav_account(
+    input: WebDavAccountInput,
+    secrets: &Secrets,
+) -> Result<(WebDavAccount, Option<String>), AppError> {
+    let id = input.id.trim().to_string();
+    validate_webdav_account_id(&id)?;
+    let base_url = webdav::normalize_base_url(&input.base_url)?;
+    if base_url.is_empty() {
+        return Err(AppError::InvalidInput("WebDAV 地址不能为空".into()));
+    }
+    let username = input.username.trim().to_string();
+    if username.is_empty() {
+        return Err(AppError::InvalidInput("请填写 WebDAV 用户名".into()));
+    }
+    let remote_dir = webdav::validate_remote_dir(&input.remote_dir)?;
+    let password = match input.password {
+        Some(value) if value.is_empty() => None,
+        Some(value) => Some(value),
+        None => secrets.get(&webdav_secret_ref(&id)).map(str::to_string),
+    };
+    Ok((
+        WebDavAccount {
+            id,
+            name: input.name.trim().to_string(),
+            base_url,
+            username,
+            remote_dir,
+        },
+        password,
+    ))
+}
+
 /// 两个通道的配置分别校验并保存；只有当前通道需要「启用时完整」。
 /// 密码语义：None = 保留旧值，Some("") = 清除，Some(v) = 覆盖。
-/// 返回的第三项表示连接参数（通道 / 地址 / 凭据）是否变化，调用方据此作废旧远端的同步基线。
+/// 返回的第三项表示连接参数（通道 / 当前账号 / 凭据）是否变化，调用方据此作废旧远端的同步基线。
 pub fn set_cloud_settings_at(
     config_path: &std::path::Path,
     secrets_path: &std::path::Path,
@@ -260,42 +391,118 @@ pub fn set_cloud_settings_at(
     let mut secrets = Secrets::load(secrets_path)?;
     // 连接参数以保存前的值为基线：任何一项变化都要让旧远端的同步状态作废。
     let previous_cloud = current.cloud.clone();
-    let previous_password = secrets.get(&cloud_secret_ref()).map(str::to_string);
+    let previous_accounts = effective_webdav_accounts(&previous_cloud);
+    let previous_account = active_webdav_account(&previous_cloud);
+    let previous_password = previous_account
+        .as_ref()
+        .and_then(|account| secrets.get(&webdav_secret_ref(&account.id)).map(str::to_string));
     let previous_oss_secret = secrets.get(&oss_secret_ref()).map(str::to_string);
 
     let provider = input.provider;
-    let base_url = webdav::normalize_base_url(&input.base_url)?;
-    let username = input.username.trim().to_string();
-    let remote_dir = webdav::validate_remote_dir(&input.remote_dir)?;
     let oss_region = settings::validate_oss_region(&input.oss_region)?;
     let oss_bucket = settings::validate_oss_bucket(&input.oss_bucket)?;
     let oss_access_key_id = input.oss_access_key_id.trim().to_string();
     let oss_prefix = webdav::validate_remote_dir(&input.oss_prefix)?;
 
-    // ── WebDAV 配置：地址为空表示清除这一通道 ──
-    if base_url.is_empty() {
-        current.cloud.base_url.clear();
-        current.cloud.username.clear();
-        secrets.remove(&cloud_secret_ref());
-    } else {
-        if username.is_empty() {
-            return Err(AppError::InvalidInput("请填写 WebDAV 用户名".into()));
+    // ── WebDAV：整表保存；空列表 + 空旧地址表示清除这一通道 ──
+    let mut next_accounts: Vec<WebDavAccount> = Vec::new();
+    if !input.webdav_accounts.is_empty() {
+        if input.webdav_accounts.len() > settings::MAX_WEBDAV_ACCOUNTS {
+            return Err(AppError::InvalidInput(format!(
+                "最多只能配置 {} 个 WebDAV 账号",
+                settings::MAX_WEBDAV_ACCOUNTS
+            )));
         }
-        let next_password = match input.password {
-            Some(value) if value.is_empty() => {
-                secrets.remove(&cloud_secret_ref());
-                None
+        let mut seen = HashSet::new();
+        // 第三项记录「密码被显式清空」：None 既可能是保留旧值，也可能是清空，落盘动作不同。
+        let mut prepared = Vec::with_capacity(input.webdav_accounts.len());
+        for raw in input.webdav_accounts {
+            let cleared = matches!(raw.password.as_deref(), Some(""));
+            let (account, password) = prepare_webdav_account(raw, &secrets)?;
+            if !seen.insert(account.id.clone()) {
+                return Err(AppError::InvalidInput(format!(
+                    "WebDAV 账号 id 重复：{}",
+                    account.id
+                )));
             }
-            Some(value) => Some(value),
-            None => secrets.get(&cloud_secret_ref()).map(str::to_string),
-        };
-        let Some(next_password) = next_password else {
+            prepared.push((account, password, cleared));
+        }
+        // 先删掉已从列表移除账号的密码，再写入新值；避免旧密码残留。
+        let next_ids: HashSet<&str> = prepared
+            .iter()
+            .map(|(account, _, _)| account.id.as_str())
+            .collect();
+        for old in &previous_accounts {
+            if !next_ids.contains(old.id.as_str()) {
+                secrets.remove(&webdav_secret_ref(&old.id));
+            }
+        }
+        for (account, password, cleared) in &prepared {
+            match (password, cleared) {
+                (Some(password), _) => {
+                    secrets.insert(&webdav_secret_ref(&account.id), password);
+                }
+                (None, true) => {
+                    secrets.remove(&webdav_secret_ref(&account.id));
+                }
+                (None, false) => {}
+            }
+        }
+        next_accounts = prepared
+            .into_iter()
+            .map(|(account, _, _)| account)
+            .collect();
+    } else if !input.base_url.trim().is_empty() {
+        // 兼容旧的单账号请求：等价于只提交一个账号。
+        let id = settings::LEGACY_WEBDAV_ACCOUNT_ID.to_string();
+        let (account, password) = prepare_webdav_account(
+            WebDavAccountInput {
+                id: id.clone(),
+                name: "默认账号".into(),
+                base_url: input.base_url,
+                username: input.username,
+                remote_dir: input.remote_dir,
+                password: input.password,
+            },
+            &secrets,
+        )?;
+        let Some(password) = password else {
             return Err(AppError::InvalidInput("请填写 WebDAV 密码".into()));
         };
-        current.cloud.base_url = base_url;
-        current.cloud.username = username;
-        secrets.insert(&cloud_secret_ref(), &next_password);
+        for old in &previous_accounts {
+            if old.id != id {
+                secrets.remove(&webdav_secret_ref(&old.id));
+            }
+        }
+        secrets.insert(&webdav_secret_ref(&id), &password);
+        next_accounts.push(account);
+    } else {
+        // 新旧字段都为空：清空 WebDAV 通道及其全部密码。
+        for old in &previous_accounts {
+            secrets.remove(&webdav_secret_ref(&old.id));
+        }
     }
+
+    // 选当前账号：表单指定 > 原当前账号 > 第一个；都无效时清空。
+    let requested_active = input.active_webdav.clone();
+    let active_id = requested_active
+        .filter(|id| next_accounts.iter().any(|account| &account.id == id))
+        .or_else(|| {
+            // 旧设置文件没有 activeWebdav 时，按「有效当前账号」回退，而不是直接取第一个。
+            previous_account
+                .as_ref()
+                .map(|account| account.id.clone())
+                .filter(|id| next_accounts.iter().any(|account| &account.id == id))
+        })
+        .or_else(|| next_accounts.first().map(|account| account.id.clone()));
+    current.cloud.webdav_accounts = next_accounts;
+    current.cloud.active_webdav = active_id;
+    // 旧单账号字段不再承载数据；读取侧会用当前账号回填。
+    current.cloud.base_url.clear();
+    current.cloud.username.clear();
+    current.cloud.remote_dir = active_webdav_account(&current.cloud)
+        .map(|account| account.remote_dir.clone())
+        .unwrap_or_else(settings::default_cloud_remote_dir);
 
     // ── 阿里云 OSS 配置：Region / Bucket / AccessKey ID 全空表示清除这一通道 ──
     let oss_present =
@@ -328,23 +535,23 @@ pub fn set_cloud_settings_at(
         current.cloud.oss_prefix = oss_prefix;
         secrets.insert(&oss_secret_ref(), &next_secret);
     }
-    current.cloud.remote_dir = remote_dir;
 
     // 当前通道没有任何配置时，启用请求退化为「不启用」——清空地址本来就是在关通道。
     let channel_present = match provider {
-        CloudProvider::Webdav => !current.cloud.base_url.is_empty(),
+        CloudProvider::Webdav => active_webdav_account(&current.cloud).is_some(),
         CloudProvider::Oss => oss_present,
     };
     let enabled = input.enabled && channel_present;
-    // 启用前必须确认当前通道的配置完整，避免自动任务拿着半截配置反复失败。
+    // 启用前必须确认当前账号的配置完整，避免自动任务拿着半截配置反复失败。
     if enabled {
         let ready = match provider {
-            CloudProvider::Webdav => {
-                !current.cloud.username.is_empty()
+            CloudProvider::Webdav => active_webdav_account(&current.cloud).is_some_and(|account| {
+                !account.base_url.is_empty()
+                    && !account.username.is_empty()
                     && secrets
-                        .get(&cloud_secret_ref())
+                        .get(&webdav_secret_ref(&account.id))
                         .is_some_and(|value| !value.is_empty())
-            }
+            }),
             CloudProvider::Oss => {
                 !current.cloud.oss_region.is_empty()
                     && !current.cloud.oss_bucket.is_empty()
@@ -374,16 +581,17 @@ pub fn set_cloud_settings_at(
 
     secrets.save(secrets_path)?;
     settings::save_to(config_path, &current)?;
-    let next_password = secrets.get(&cloud_secret_ref()).map(str::to_string);
+    let next_account = active_webdav_account(&current.cloud);
+    let next_password = next_account
+        .as_ref()
+        .and_then(|account| secrets.get(&webdav_secret_ref(&account.id)).map(str::to_string));
     let next_oss_secret = secrets.get(&oss_secret_ref()).map(str::to_string);
     // 只比较当前启用的通道：保存另一个通道的配置不应作废当前通道的同步基线。
     let connection_changed = previous_cloud.provider != current.cloud.provider
         || match current.cloud.provider {
             CloudProvider::Webdav => {
-                previous_cloud.base_url != current.cloud.base_url
-                    || previous_cloud.username != current.cloud.username
-                    || previous_cloud.remote_dir != current.cloud.remote_dir
-                    || previous_password != next_password
+                webdav_connection_key(previous_account.as_ref(), previous_password.as_deref())
+                    != webdav_connection_key(next_account.as_ref(), next_password.as_deref())
             }
             CloudProvider::Oss => {
                 previous_cloud.oss_region != current.cloud.oss_region
@@ -394,6 +602,31 @@ pub fn set_cloud_settings_at(
             }
         };
     Ok((current, secrets, connection_changed))
+}
+
+/// 切换当前 WebDAV 账号：只改选择，不动账号本身；返回第三项表示远端是否随之变化。
+pub fn set_active_webdav_account_at(
+    config_path: &std::path::Path,
+    secrets_path: &std::path::Path,
+    account_id: &str,
+) -> Result<(AppSettings, Secrets, bool), AppError> {
+    let mut current = settings::load_from(config_path)?;
+    let secrets = Secrets::load(secrets_path)?;
+    if !effective_webdav_accounts(&current.cloud)
+        .iter()
+        .any(|account| account.id == account_id)
+    {
+        return Err(AppError::NotFound(format!("WebDAV 账号不存在：{account_id}")));
+    }
+    // 旧设置文件没有 activeWebdav 时，按有效账号判断，避免把「切到第一个」误当成换远端。
+    let current_active = active_webdav_account(&current.cloud).map(|account| account.id);
+    let changed = current_active.as_deref() != Some(account_id)
+        && current.cloud.provider == CloudProvider::Webdav;
+    if current_active.as_deref() != Some(account_id) {
+        current.cloud.active_webdav = Some(account_id.to_string());
+        settings::save_to(config_path, &current)?;
+    }
+    Ok((current, secrets, changed))
 }
 
 pub fn set_close_to_tray_at(
@@ -656,10 +889,13 @@ mod tests {
             auto_upload,
             auto_download,
             upload_delay_hours,
+            webdav_accounts: Vec::new(),
+            active_webdav: None,
             base_url: base_url.into(),
             username: username.into(),
             password: password.map(str::to_string),
             remote_dir: remote_dir.into(),
+            webdav_account_id: None,
             oss_region: String::new(),
             oss_bucket: String::new(),
             oss_access_key_id: String::new(),
@@ -1488,10 +1724,13 @@ mod tests {
             auto_upload: true,
             auto_download: false,
             upload_delay_hours: 1,
+            webdav_accounts: Vec::new(),
+            active_webdav: None,
             base_url: "https://dav.example.com/dav".into(),
             username: "me".into(),
             password: Some("pw".into()),
             remote_dir: "ccswitchx".into(),
+            webdav_account_id: None,
             oss_region: "cn-hangzhou".into(),
             oss_bucket: "my-bucket".into(),
             oss_access_key_id: "AKID".into(),
@@ -1602,5 +1841,219 @@ mod tests {
             url.as_str(),
             "https://dav.example.com/dav/ccswitchx/ccswitchx-backup.zip"
         );
+    }
+
+    fn multi_account_input(
+        accounts: Vec<WebDavAccountInput>,
+        active: Option<&str>,
+    ) -> CloudSettingsInput {
+        CloudSettingsInput {
+            provider: CloudProvider::Webdav,
+            enabled: false,
+            auto_upload: false,
+            auto_download: false,
+            upload_delay_hours: 1,
+            webdav_accounts: accounts,
+            active_webdav: active.map(str::to_string),
+            base_url: String::new(),
+            username: String::new(),
+            password: None,
+            remote_dir: String::new(),
+            webdav_account_id: None,
+            oss_region: String::new(),
+            oss_bucket: String::new(),
+            oss_access_key_id: String::new(),
+            oss_access_key_secret: None,
+            oss_prefix: String::new(),
+        }
+    }
+
+    fn account_input(id: &str, username: &str, password: Option<&str>) -> WebDavAccountInput {
+        WebDavAccountInput {
+            id: id.into(),
+            name: format!("账号 {id}"),
+            base_url: format!("https://{id}.example.com/dav"),
+            username: username.into(),
+            remote_dir: "ccswitchx".into(),
+            password: password.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn saves_multiple_webdav_accounts_with_separate_passwords() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let secrets_path = dir.path().join("secrets.local.json");
+
+        let (saved, secrets, changed) = set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            multi_account_input(
+                vec![
+                    account_input("a", "me-a", Some("pw-a")),
+                    account_input("b", "me-b", Some("pw-b")),
+                ],
+                Some("b"),
+            ),
+        )
+        .unwrap();
+
+        assert!(changed);
+        assert_eq!(saved.cloud.webdav_accounts.len(), 2);
+        assert_eq!(saved.cloud.active_webdav.as_deref(), Some("b"));
+        assert_eq!(secrets.get(&webdav_secret_ref("a")), Some("pw-a"));
+        assert_eq!(secrets.get(&webdav_secret_ref("b")), Some("pw-b"));
+        // 旧单账号位置不再被写入。
+        assert!(secrets.get(&cloud_secret_ref()).is_none());
+
+        let view = cloud_view(&saved, &secrets);
+        assert_eq!(view.webdav_accounts.len(), 2);
+        assert_eq!(view.active_webdav.as_deref(), Some("b"));
+        assert_eq!(view.base_url, "https://b.example.com/dav");
+        assert!(view.has_password);
+    }
+
+    #[test]
+    fn switching_active_webdav_account_changes_the_connection() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let secrets_path = dir.path().join("secrets.local.json");
+        set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            multi_account_input(
+                vec![
+                    account_input("a", "me-a", Some("pw-a")),
+                    account_input("b", "me-b", Some("pw-b")),
+                ],
+                Some("a"),
+            ),
+        )
+        .unwrap();
+
+        let (saved, _, changed) =
+            set_active_webdav_account_at(&config, &secrets_path, "b").unwrap();
+        assert!(changed);
+        assert_eq!(saved.cloud.active_webdav.as_deref(), Some("b"));
+        let connection = active_webdav_account(&saved.cloud).unwrap();
+        assert_eq!(connection.username, "me-b");
+
+        // 重复切到同一个账号不算连接变化。
+        let (_, _, changed) =
+            set_active_webdav_account_at(&config, &secrets_path, "b").unwrap();
+        assert!(!changed);
+        assert!(set_active_webdav_account_at(&config, &secrets_path, "missing").is_err());
+    }
+
+    #[test]
+    fn clearing_an_account_password_removes_only_that_secret() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let secrets_path = dir.path().join("secrets.local.json");
+        set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            multi_account_input(
+                vec![
+                    account_input("a", "me-a", Some("pw-a")),
+                    account_input("b", "me-b", Some("pw-b")),
+                ],
+                Some("a"),
+            ),
+        )
+        .unwrap();
+
+        let (_, secrets, _) = set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            multi_account_input(
+                vec![
+                    account_input("a", "me-a", Some("")),
+                    account_input("b", "me-b", None),
+                ],
+                Some("b"),
+            ),
+        )
+        .unwrap();
+        assert!(secrets.get(&webdav_secret_ref("a")).is_none());
+        assert_eq!(secrets.get(&webdav_secret_ref("b")), Some("pw-b"));
+    }
+
+    #[test]
+    fn removing_an_account_removes_its_secret_and_falls_back_to_first() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let secrets_path = dir.path().join("secrets.local.json");
+        set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            multi_account_input(
+                vec![
+                    account_input("a", "me-a", Some("pw-a")),
+                    account_input("b", "me-b", Some("pw-b")),
+                ],
+                Some("b"),
+            ),
+        )
+        .unwrap();
+
+        let (saved, secrets, changed) = set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            multi_account_input(vec![account_input("a", "me-a", None)], None),
+        )
+        .unwrap();
+        assert!(changed, "当前账号从 b 回退到 a，必须作废旧基线");
+        assert_eq!(saved.cloud.webdav_accounts.len(), 1);
+        assert_eq!(saved.cloud.active_webdav.as_deref(), Some("a"));
+        assert!(secrets.get(&webdav_secret_ref("b")).is_none());
+    }
+
+    #[test]
+    fn legacy_single_account_save_migrates_into_the_account_list() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let secrets_path = dir.path().join("secrets.local.json");
+
+        let (saved, secrets, _) = set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            cloud_input(
+                "https://dav.example.com/dav",
+                "me",
+                Some("pw"),
+                "ccswitchx",
+                true,
+                false,
+                false,
+                1,
+            ),
+        )
+        .unwrap();
+        assert_eq!(saved.cloud.webdav_accounts.len(), 1);
+        assert_eq!(
+            saved.cloud.active_webdav.as_deref(),
+            Some(crate::settings::LEGACY_WEBDAV_ACCOUNT_ID)
+        );
+        assert!(saved.cloud.base_url.is_empty(), "旧字段不再承载数据");
+        assert_eq!(secrets.get(&cloud_secret_ref()), Some("pw"));
+    }
+
+    #[test]
+    fn enabling_requires_the_active_account_to_have_a_password() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let secrets_path = dir.path().join("secrets.local.json");
+
+        let mut input = multi_account_input(
+            vec![
+                account_input("a", "me-a", Some("pw-a")),
+                account_input("b", "me-b", Some("")),
+            ],
+            Some("b"),
+        );
+        input.enabled = true;
+        let error = set_cloud_settings_at(&config, &secrets_path, input).unwrap_err();
+        assert!(error.to_string().contains("WebDAV"));
     }
 }

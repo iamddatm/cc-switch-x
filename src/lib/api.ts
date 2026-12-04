@@ -14,6 +14,8 @@ import type {
   CloudSettingsView,
   CloudStatus,
   CloudTestInput,
+  WebDavAccountsPreview,
+  WebDavImportMode,
   ConflictPolicy,
   DetectedProxy,
   DiscoveredSkillInstallInput,
@@ -161,6 +163,25 @@ export const api = {
   getCloudSettings: () => invoke<CloudSettingsView>("get_cloud_settings"),
   setCloudSettings: (input: CloudSettingsInput) =>
     invoke<CloudSettingsView>("set_cloud_settings", { input }),
+  setActiveWebdavAccount: (accountId: string) =>
+    invoke<CloudSettingsView>("set_active_webdav_account", { accountId }),
+  exportWebdavAccounts: (path: string, passphrase: string) =>
+    invoke<number>("export_webdav_accounts", { path, passphrase }),
+  previewWebdavAccountsImport: (path: string, passphrase: string) =>
+    invoke<WebDavAccountsPreview>("preview_webdav_accounts_import", {
+      path,
+      passphrase,
+    }),
+  importWebdavAccounts: (
+    path: string,
+    passphrase: string,
+    mode: WebDavImportMode,
+  ) =>
+    invoke<CloudSettingsView>("import_webdav_accounts", {
+      path,
+      passphrase,
+      mode,
+    }),
   testCloudConnection: (input: CloudTestInput) =>
     invoke<number>("test_cloud_connection", { input }),
   getCloudStatus: () => invoke<CloudStatus>("get_cloud_status"),

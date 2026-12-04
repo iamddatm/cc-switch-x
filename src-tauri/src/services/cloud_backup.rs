@@ -14,8 +14,12 @@ use crate::net::webdav::{
 use crate::net::ProxyConfig;
 use crate::services::backup::{self, ManagedAssetKind};
 use crate::services::git_sync;
-use crate::services::settings::{cloud_secret_ref, oss_secret_ref, CloudSettingsInput};
-use crate::settings::{CloudBackupSettings, CloudProvider};
+use crate::services::settings::{
+    cloud_secret_ref, oss_secret_ref, webdav_secret_ref, CloudSettingsInput,
+};
+use crate::settings::{
+    active_webdav_account, flatten_active_webdav_account, CloudBackupSettings, CloudProvider,
+};
 use crate::state::AppState;
 use crate::store::atomic::write_atomic;
 use crate::store::Store;
@@ -415,26 +419,31 @@ fn is_configured(cloud: &CloudBackupSettings, has_password: bool, has_oss_secret
 }
 
 /// 一次性读出云备份设置与两把凭据；锁顺序固定 settings → secrets。
+/// 返回的 `cloud` 已把当前 WebDAV 账号摊平到旧单账号字段，调用方不必关心多账号。
 fn read_cloud_settings(
     state: &AppState,
 ) -> Result<(CloudBackupSettings, Option<String>, Option<String>), AppError> {
-    let cloud = {
+    let mut cloud = {
         let settings = state
             .settings
             .lock()
             .map_err(|_| AppError::Cloud("读取云备份设置失败".into()))?;
         settings.cloud.clone()
     };
+    let active = active_webdav_account(&cloud);
     let (password, oss_secret) = {
         let secrets = state
             .secrets
             .lock()
             .map_err(|_| AppError::Cloud("读取云备份密钥失败".into()))?;
         (
-            secrets.get(&cloud_secret_ref()).map(str::to_string),
+            active
+                .as_ref()
+                .and_then(|account| secrets.get(&webdav_secret_ref(&account.id)).map(str::to_string)),
             secrets.get(&oss_secret_ref()).map(str::to_string),
         )
     };
+    flatten_active_webdav_account(&mut cloud);
     Ok((cloud, password, oss_secret))
 }
 
@@ -662,12 +671,18 @@ pub fn test_connection(
             let password = match input.password.as_deref() {
                 Some(value) if !value.is_empty() => value.to_string(),
                 _ => {
+                    // 表单留空表示沿用已保存密码：按账号 id 取；没有 id 时回退旧单账号位置。
+                    let secret_ref = input
+                        .webdav_account_id
+                        .as_deref()
+                        .map(webdav_secret_ref)
+                        .unwrap_or_else(cloud_secret_ref);
                     let secrets = state
                         .secrets
                         .lock()
                         .map_err(|_| AppError::Cloud("读取云备份密钥失败".into()))?;
                     secrets
-                        .get(&cloud_secret_ref())
+                        .get(&secret_ref)
                         .map(str::to_string)
                         .unwrap_or_default()
                 }
@@ -1695,10 +1710,13 @@ mod tests {
             auto_upload: false,
             auto_download: false,
             upload_delay_hours: 1,
+            webdav_accounts: Vec::new(),
+            active_webdav: None,
             base_url: base_url.into(),
             username: "me".into(),
             password: password.map(str::to_string),
             remote_dir: "ccswitchx".into(),
+            webdav_account_id: None,
             oss_region: String::new(),
             oss_bucket: String::new(),
             oss_access_key_id: String::new(),
@@ -3022,5 +3040,80 @@ mod tests {
         assert!(snapshots
             .iter()
             .any(|snapshot| snapshot.kind == SnapshotKind::PreRestore));
+    }
+
+    #[test]
+    fn active_webdav_account_drives_the_cloud_connection() {
+        let server_a = FakeWebDav::start("me", "pw-a");
+        let server_b = FakeWebDav::start("me", "pw-b");
+        let settings = CloudBackupSettings {
+            provider: CloudProvider::Webdav,
+            webdav_accounts: vec![
+                crate::settings::WebDavAccount {
+                    id: "a".into(),
+                    name: "A".into(),
+                    base_url: server_a.base_url(),
+                    username: "me".into(),
+                    remote_dir: "ccswitchx".into(),
+                },
+                crate::settings::WebDavAccount {
+                    id: "b".into(),
+                    name: "B".into(),
+                    base_url: server_b.base_url(),
+                    username: "me".into(),
+                    remote_dir: "ccswitchx".into(),
+                },
+            ],
+            active_webdav: Some("b".into()),
+            ..CloudBackupSettings::default()
+        };
+        let state = test_state(settings, None);
+        {
+            let mut secrets = state.secrets.lock().unwrap();
+            secrets.insert(&webdav_secret_ref("a"), "pw-a");
+            secrets.insert(&webdav_secret_ref("b"), "pw-b");
+        }
+
+        let connection = read_connection(&state).unwrap();
+        assert_eq!(connection.cloud.base_url, server_b.base_url());
+        assert_eq!(connection.webdav_password, "pw-b");
+    }
+
+    #[test]
+    fn connection_test_looks_up_the_password_of_the_selected_account() {
+        let server_a = FakeWebDav::start("me", "pw-a");
+        let server_b = FakeWebDav::start("me", "pw-b");
+        let settings = CloudBackupSettings {
+            provider: CloudProvider::Webdav,
+            webdav_accounts: vec![
+                crate::settings::WebDavAccount {
+                    id: "a".into(),
+                    name: "A".into(),
+                    base_url: server_a.base_url(),
+                    username: "me".into(),
+                    remote_dir: "ccswitchx".into(),
+                },
+                crate::settings::WebDavAccount {
+                    id: "b".into(),
+                    name: "B".into(),
+                    base_url: server_b.base_url(),
+                    username: "me".into(),
+                    remote_dir: "ccswitchx".into(),
+                },
+            ],
+            active_webdav: Some("a".into()),
+            ..CloudBackupSettings::default()
+        };
+        let state = test_state(settings, None);
+        {
+            let mut secrets = state.secrets.lock().unwrap();
+            secrets.insert(&webdav_secret_ref("a"), "pw-a");
+            secrets.insert(&webdav_secret_ref("b"), "pw-b");
+        }
+
+        let mut input = webdav_test_input(&server_b.base_url(), None);
+        input.webdav_account_id = Some("b".into());
+        test_connection(&state, &input).unwrap();
+        assert!(server_b.request_count("MKCOL") + server_b.request_count("PROPFIND") > 0);
     }
 }
