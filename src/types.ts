@@ -42,6 +42,25 @@ export interface PluginActionOutcome {
   message: string | null;
 }
 
+export interface PluginUpdateInfo {
+  id: string;
+  name: string;
+  installedVersion: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  note?: string | null;
+}
+
+export interface PluginCheckReport {
+  checkedAt: number;
+  /** 市场目录版本高于已安装版本。 */
+  updates: PluginUpdateInfo[];
+  /** 已安装且已是最新。 */
+  upToDate: string[];
+  /** 查不到目录版本或版本号不可比较。 */
+  unknown: PluginUpdateInfo[];
+}
+
 export interface AssetSummary {
   assetType: AssetType;
   id: string;

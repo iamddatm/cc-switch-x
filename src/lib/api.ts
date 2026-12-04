@@ -78,6 +78,7 @@ import type {
   UnmanagedSkillReport,
   UpdateInfo,
   PluginActionOutcome,
+  PluginCheckReport,
   PluginEntry,
   PluginMarketplace,
 } from "../types";
@@ -342,6 +343,8 @@ export const api = {
   listClaudePlugins: () => invoke<PluginEntry[]>("list_claude_plugins"),
   listClaudePluginMarketplaces: () =>
     invoke<PluginMarketplace[]>("list_claude_plugin_marketplaces"),
+  checkClaudePluginUpdates: () =>
+    invoke<PluginCheckReport>("check_claude_plugin_updates"),
   installClaudePlugin: (id: string) =>
     invoke<PluginActionOutcome>("install_claude_plugin", { id }),
   uninstallClaudePlugin: (id: string) =>
@@ -356,6 +359,10 @@ export const api = {
     invoke<PluginActionOutcome>("remove_claude_plugin_marketplace", { name }),
   refreshClaudePluginMarketplaces: () =>
     invoke<PluginActionOutcome>("refresh_claude_plugin_marketplaces"),
+  revealClaudePluginLocation: (id: string) =>
+    invoke<void>("reveal_claude_plugin_location", { id }),
+  revealClaudeMarketplaceLocation: (name: string) =>
+    invoke<void>("reveal_claude_marketplace_location", { name }),
   listSessions: (agentId?: string, query?: string, offset?: number, limit?: number) =>
     invoke<SessionSummary[]>("list_sessions", { agentId, query, offset, limit }),
   getSession: (agentId: string, sessionId: string, offset?: number, limit?: number) =>

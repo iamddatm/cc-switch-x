@@ -10,7 +10,7 @@ import { Notice } from "../components/ui/Notice";
 import { PageHeader } from "../components/ui/PageHeader";
 import { usePlugins } from "../hooks/usePlugins";
 import { api } from "../lib/api";
-import type { PluginActionOutcome } from "../types";
+import type { PluginActionOutcome, PluginCheckReport } from "../types";
 
 type ConfirmKind = "install" | "uninstall" | "add-market" | "remove-market";
 type ConfirmAction = { kind: ConfirmKind; id: string };
@@ -73,8 +73,17 @@ export function PluginsPanel() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmAction | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkReport, setCheckReport] = useState<PluginCheckReport | null>(null);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [batchConfirm, setBatchConfirm] = useState(false);
+  const [batchUpdating, setBatchUpdating] = useState(false);
+  const [batchFailures, setBatchFailures] = useState<string[]>([]);
 
-  const run = async (id: string, action: () => Promise<PluginActionOutcome>) => {
+  const run = async (
+    id: string,
+    action: () => Promise<PluginActionOutcome>,
+  ): Promise<boolean> => {
     setBusyId(id);
     setActionError(null);
     setActionMessage(null);
@@ -84,8 +93,10 @@ export function PluginsPanel() {
         outcome.message ?? (outcome.changed ? "操作已完成。" : "已是最新版本。"),
       );
       await reload();
+      return true;
     } catch (cause) {
       setActionError(String(cause));
+      return false;
     } finally {
       setBusyId(null);
     }
@@ -98,6 +109,131 @@ export function PluginsPanel() {
     void reload();
   };
 
+  /** 打开目录或外链：只做错误展示，不触发插件列表刷新。 */
+  const quietly = async (task: () => Promise<void>) => {
+    setActionError(null);
+    try {
+      await task();
+    } catch (cause) {
+      setActionError(String(cause));
+    }
+  };
+
+  /** 只有 `owner/repo` 能拼成 GitHub 链接；url / 本地路径来源不渲染外链。 */
+  const githubUrl = (repo: string | null): string | null =>
+    repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)
+      ? `https://github.com/${repo}`
+      : null;
+
+  const updatesCount = checkReport?.updates.length ?? 0;
+  const updateById = new Map(
+    (checkReport?.updates ?? []).map((update) => [update.id, update]),
+  );
+
+  /**
+   * 只读检查：先刷新市场（联网、走应用代理），再用 CLI 的市场目录版本比对。
+   * 刷新失败不阻断比对，只是结果可能来自旧目录，用 checkError 说明。
+   */
+  const checkUpdates = async () => {
+    setChecking(true);
+    setCheckError(null);
+    setActionError(null);
+    setActionMessage(null);
+    setBatchFailures([]);
+    let refreshError: string | null = null;
+    try {
+      await api.refreshClaudePluginMarketplaces();
+    } catch (cause) {
+      refreshError = String(cause);
+    }
+    try {
+      setCheckReport(await api.checkClaudePluginUpdates());
+      if (refreshError) {
+        setCheckError(`市场刷新失败，以下按本地目录比对：${refreshError}`);
+      }
+    } catch (cause) {
+      setCheckError(
+        refreshError
+          ? `市场刷新失败：${refreshError}；检查更新失败：${String(cause)}`
+          : String(cause),
+      );
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  /** 单个更新：成功后把它从「可更新」列表里摘掉，徽标立即消失。 */
+  const updateOne = async (id: string) => {
+    setBusyId(id);
+    setActionError(null);
+    setActionMessage(null);
+    try {
+      const outcome = await api.updateClaudePlugin(id);
+      setActionMessage(
+        outcome.message ??
+          (outcome.changed ? "插件已更新，重启 Claude Code 后生效。" : "已是最新版本。"),
+      );
+      setCheckReport((previous) =>
+        previous
+          ? {
+              ...previous,
+              updates: previous.updates.filter((update) => update.id !== id),
+              upToDate: [...previous.upToDate, id],
+            }
+          : previous,
+      );
+      await reload();
+    } catch (cause) {
+      setActionError(String(cause));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  /** 全部更新：逐个调用 CLI；失败的留在列表里，用户可以再点一次重试。 */
+  const runBatchUpdate = async () => {
+    const ids = checkReport?.updates.map((update) => update.id) ?? [];
+    if (ids.length === 0) return;
+    setBatchConfirm(false);
+    setBatchUpdating(true);
+    setActionError(null);
+    setActionMessage(null);
+    setBatchFailures([]);
+    let changed = 0;
+    let upToDate = 0;
+    const failed: string[] = [];
+    const done: string[] = [];
+    for (const id of ids) {
+      try {
+        const outcome = await api.updateClaudePlugin(id);
+        if (outcome.changed) changed += 1;
+        else upToDate += 1;
+        done.push(id);
+      } catch (cause) {
+        failed.push(`${id}：${String(cause)}`);
+      }
+    }
+    if (done.length > 0) {
+      setCheckReport((previous) =>
+        previous
+          ? {
+              ...previous,
+              updates: previous.updates.filter((update) => !done.includes(update.id)),
+              upToDate: [...previous.upToDate, ...done],
+            }
+          : previous,
+      );
+    }
+    setActionMessage(
+      `更新完成：已更新 ${changed} 个${upToDate ? `，已是最新 ${upToDate} 个` : ""}${
+        failed.length ? `，失败 ${failed.length} 个` : ""
+      }。重启 Claude Code 后生效。`,
+    );
+    setBatchFailures(failed);
+    setBatchUpdating(false);
+    await reload();
+  };
+
   const confirmAction = async () => {
     if (!confirm) return;
     const { kind, id } = confirm;
@@ -107,7 +243,17 @@ export function PluginsPanel() {
         await run(id, () => api.installClaudePlugin(id));
         break;
       case "uninstall":
-        await run(id, () => api.uninstallClaudePlugin(id));
+        // 卸载成功后把「可更新」条目一起摘掉，页头计数不会停在旧值。
+        if (await run(id, () => api.uninstallClaudePlugin(id))) {
+          setCheckReport((previous) =>
+            previous
+              ? {
+                  ...previous,
+                  updates: previous.updates.filter((update) => update.id !== id),
+                }
+              : previous,
+          );
+        }
         break;
       case "add-market":
         await run(`market:${id}`, () => api.addClaudePluginMarketplace(id));
@@ -119,7 +265,8 @@ export function PluginsPanel() {
   };
 
   const confirmDialog = confirm ? confirmCopy(confirm) : null;
-  const busy = busyId !== null;
+  // 检查要刷新市场、批量更新要逐个跑 CLI，两者进行中都不允许同一批插件再被操作。
+  const busy = busyId !== null || batchUpdating || checking;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -128,10 +275,28 @@ export function PluginsPanel() {
         title="插件"
         description="Claude Code 插件与市场（user 范围）。插件由 Claude Code 管理，这里只读写 user 范围。"
         actions={
-          <Button onClick={reloadAll} disabled={loading || busy}>
-            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
-            刷新
-          </Button>
+          <>
+            {updatesCount > 0 && !checking && (
+              <Button
+                variant="primary"
+                onClick={() => setBatchConfirm(true)}
+                disabled={busy || batchUpdating}
+              >
+                全部更新（{updatesCount} 个）
+              </Button>
+            )}
+            <Button
+              onClick={() => void checkUpdates()}
+              loading={checking}
+              disabled={plugins.length === 0 || busy || loading || batchUpdating}
+            >
+              检查更新
+            </Button>
+            <Button onClick={reloadAll} disabled={loading || busy || checking || batchUpdating}>
+              <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
+              刷新
+            </Button>
+          </>
         }
       />
 
@@ -150,6 +315,46 @@ export function PluginsPanel() {
         {actionMessage && (
           <Notice tone="success" className="mb-4">
             {actionMessage}
+          </Notice>
+        )}
+        {checking && (
+          <Notice tone="info" className="mb-4">
+            正在刷新市场并比对版本…
+          </Notice>
+        )}
+        {batchUpdating && (
+          <Notice tone="info" className="mb-4">
+            正在逐个更新插件…完成后需要重启 Claude Code 生效。
+          </Notice>
+        )}
+        {checkReport && !checking && (
+          <Notice tone={updatesCount > 0 ? "warning" : "success"} className="mb-4">
+            {updatesCount > 0
+              ? `发现 ${updatesCount} 个可更新${
+                  checkReport.unknown.length
+                    ? `，${checkReport.unknown.length} 个无法判断`
+                    : ""
+                }。`
+              : checkReport.unknown.length > 0
+                ? `没有发现可更新；${checkReport.unknown.length} 个无法判断。`
+                : "已安装的插件都是最新版本。"}
+          </Notice>
+        )}
+        {checkReport && checkReport.unknown.length > 0 && (
+          <Notice tone="info" className="mb-4">
+            {checkReport.unknown
+              .map((item) => `${item.name}：${item.note ?? "无法判断"}`)
+              .join("；")}
+          </Notice>
+        )}
+        {checkError && (
+          <Notice tone="warning" className="mb-4">
+            {checkError}
+          </Notice>
+        )}
+        {batchFailures.length > 0 && (
+          <Notice tone="danger" className="mb-4">
+            更新失败 {batchFailures.length} 个：{batchFailures.join("；")}。可再点「全部更新」重试。
           </Notice>
         )}
 
@@ -194,7 +399,9 @@ export function PluginsPanel() {
                 />
               ) : (
                 <ul className="overflow-hidden rounded-panel border border-border bg-surface">
-                  {plugins.map((plugin, index) => (
+                  {plugins.map((plugin, index) => {
+                    const update = updateById.get(plugin.id);
+                    return (
                     <li
                       // 同一个插件可能同时装在多个 scope（installed_plugins.json 按 id 存数组），
                       // 只用 id 会撞 key；scope + projectPath 才能区分。
@@ -205,6 +412,16 @@ export function PluginsPanel() {
                         <span className="text-body font-medium text-fg-1">{plugin.name}</span>
                         {plugin.version && (
                           <span className="text-caption text-fg-3">v{plugin.version}</span>
+                        )}
+                        {update && (
+                          <Badge
+                            tone="warning"
+                            title={`已安装 v${update.installedVersion ?? "?"}，市场目录 v${
+                              update.latestVersion ?? "?"
+                            }`}
+                          >
+                            可更新 → v{update.latestVersion ?? "?"}
+                          </Badge>
                         )}
                         <Badge tone={plugin.enabled ? "success" : "neutral"}>
                           {plugin.enabled ? "已启用" : "已停用"}
@@ -217,9 +434,19 @@ export function PluginsPanel() {
                       <div className="mt-1 flex min-w-0 flex-wrap gap-x-3 text-caption text-fg-3">
                         <span className="font-mono">{plugin.id}</span>
                         {plugin.installPath && (
-                          <span className="min-w-0 truncate" title={plugin.installPath}>
+                          <button
+                            type="button"
+                            className="min-w-0 cursor-pointer truncate font-mono hover:text-fg-1 hover:underline"
+                            title={`在资源管理器中打开：${plugin.installPath}`}
+                            aria-label={`打开 ${plugin.name} 的安装目录`}
+                            onClick={() =>
+                              void quietly(() =>
+                                api.revealClaudePluginLocation(plugin.id),
+                              )
+                            }
+                          >
                             {plugin.installPath}
-                          </span>
+                          </button>
                         )}
                       </div>
                       {plugin.manageable && (
@@ -239,9 +466,7 @@ export function PluginsPanel() {
                             size="sm"
                             loading={busyId === plugin.id}
                             disabled={busy}
-                            onClick={() =>
-                              void run(plugin.id, () => api.updateClaudePlugin(plugin.id))
-                            }
+                            onClick={() => void updateOne(plugin.id)}
                           >
                             更新
                           </Button>
@@ -256,7 +481,8 @@ export function PluginsPanel() {
                         </div>
                       )}
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
               )}
             </section>
@@ -329,13 +555,40 @@ export function PluginsPanel() {
                         </Button>
                       </div>
                       <div className="mt-1 flex min-w-0 flex-wrap gap-x-3 text-caption text-fg-3">
-                        {marketplace.repo && (
-                          <span className="font-mono">{marketplace.repo}</span>
-                        )}
+                        {marketplace.repo &&
+                          (githubUrl(marketplace.repo) ? (
+                            <button
+                              type="button"
+                              className="cursor-pointer font-mono hover:text-fg-1 hover:underline"
+                              title={`在浏览器中打开：${githubUrl(marketplace.repo)}`}
+                              aria-label={`在浏览器打开 ${marketplace.repo} 的 GitHub`}
+                              onClick={() =>
+                                void quietly(() =>
+                                  api.openExternalUrl(
+                                    `https://github.com/${marketplace.repo}`,
+                                  ),
+                                )
+                              }
+                            >
+                              {marketplace.repo}
+                            </button>
+                          ) : (
+                            <span className="font-mono">{marketplace.repo}</span>
+                          ))}
                         {marketplace.installLocation && (
-                          <span className="min-w-0 truncate" title={marketplace.installLocation}>
+                          <button
+                            type="button"
+                            className="min-w-0 cursor-pointer truncate font-mono hover:text-fg-1 hover:underline"
+                            title={`在资源管理器中打开：${marketplace.installLocation}`}
+                            aria-label={`打开 ${marketplace.name} 市场的目录`}
+                            onClick={() =>
+                              void quietly(() =>
+                                api.revealClaudeMarketplaceLocation(marketplace.name),
+                              )
+                            }
+                          >
                             {marketplace.installLocation}
-                          </span>
+                          </button>
                         )}
                       </div>
                     </li>
@@ -355,6 +608,34 @@ export function PluginsPanel() {
         danger={confirmDialog?.danger}
         onConfirm={() => void confirmAction()}
         onCancel={() => setConfirm(null)}
+      />
+
+      <ConfirmDialog
+        open={batchConfirm}
+        title={`更新 ${updatesCount} 个插件？`}
+        confirmLabel={`更新 ${updatesCount} 个`}
+        body={
+          <div className="space-y-2">
+            <p>
+              会逐个下载并应用市场里的最新版本，更新完成后需要重启 Claude Code 才能生效。
+            </p>
+            <ul
+              aria-label="将要更新的插件"
+              className="max-h-60 divide-y divide-border overflow-y-auto rounded-control border border-border"
+            >
+              {checkReport?.updates.map((update) => (
+                <li key={update.id} className="flex items-baseline gap-2 px-3 py-2 text-body">
+                  <span className="min-w-0 truncate font-medium text-fg-1">{update.name}</span>
+                  <span className="ms-auto shrink-0 font-mono text-caption text-fg-3">
+                    v{update.installedVersion ?? "?"} → v{update.latestVersion ?? "?"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        }
+        onConfirm={() => void runBatchUpdate()}
+        onCancel={() => setBatchConfirm(false)}
       />
     </div>
   );

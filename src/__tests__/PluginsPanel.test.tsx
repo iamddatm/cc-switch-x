@@ -15,6 +15,10 @@ vi.mock("../lib/api", () => ({
     addClaudePluginMarketplace: vi.fn(),
     removeClaudePluginMarketplace: vi.fn(),
     refreshClaudePluginMarketplaces: vi.fn(),
+    revealClaudePluginLocation: vi.fn(),
+    revealClaudeMarketplaceLocation: vi.fn(),
+    openExternalUrl: vi.fn(),
+    checkClaudePluginUpdates: vi.fn(),
   },
 }));
 
@@ -59,6 +63,15 @@ beforeEach(() => {
   vi.mocked(api.refreshClaudePluginMarketplaces).mockResolvedValue(
     ok("已刷新 1 个市场"),
   );
+  vi.mocked(api.revealClaudePluginLocation).mockResolvedValue(undefined);
+  vi.mocked(api.revealClaudeMarketplaceLocation).mockResolvedValue(undefined);
+  vi.mocked(api.openExternalUrl).mockResolvedValue(undefined);
+  vi.mocked(api.checkClaudePluginUpdates).mockResolvedValue({
+    checkedAt: 1,
+    updates: [],
+    upToDate: [],
+    unknown: [],
+  });
 });
 
 afterEach(cleanup);
@@ -75,6 +88,119 @@ test("lists_installed_plugins_and_marketplaces", async () => {
   expect(screen.getByText("已安装（1）")).toBeInTheDocument();
   expect(screen.getByText("thedotmack/claude-mem")).toBeInTheDocument();
   expect(screen.getByText("市场（1）")).toBeInTheDocument();
+});
+
+test("clicking a plugin or marketplace path reveals its folder", async () => {
+  vi.mocked(api.listClaudePlugins).mockResolvedValue([plugin()]);
+  vi.mocked(api.listClaudePluginMarketplaces).mockResolvedValue([marketplace()]);
+
+  render(<PluginsPanel />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "打开 claude-mem 的安装目录" }));
+  await waitFor(() =>
+    expect(api.revealClaudePluginLocation).toHaveBeenCalledWith("claude-mem@thedotmack"),
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "打开 thedotmack 市场的目录" }));
+  await waitFor(() =>
+    expect(api.revealClaudeMarketplaceLocation).toHaveBeenCalledWith("thedotmack"),
+  );
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "在浏览器打开 thedotmack/claude-mem 的 GitHub" }),
+  );
+  await waitFor(() =>
+    expect(api.openExternalUrl).toHaveBeenCalledWith(
+      "https://github.com/thedotmack/claude-mem",
+    ),
+  );
+});
+
+test("reveal failures are shown", async () => {
+  vi.mocked(api.listClaudePlugins).mockResolvedValue([plugin()]);
+  vi.mocked(api.revealClaudePluginLocation).mockRejectedValue("目录不存在");
+
+  render(<PluginsPanel />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "打开 claude-mem 的安装目录" }));
+  expect(await screen.findByText(/目录不存在/)).toBeInTheDocument();
+});
+
+test("checking updates refreshes marketplaces and marks available versions", async () => {
+  vi.mocked(api.listClaudePlugins).mockResolvedValue([plugin()]);
+  vi.mocked(api.checkClaudePluginUpdates).mockResolvedValue({
+    checkedAt: 1,
+    updates: [
+      {
+        id: "claude-mem@thedotmack",
+        name: "claude-mem",
+        installedVersion: "15.6.0",
+        latestVersion: "15.7.0",
+        updateAvailable: true,
+      },
+    ],
+    upToDate: [],
+    unknown: [],
+  });
+
+  render(<PluginsPanel />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "检查更新" }));
+  await waitFor(() =>
+    expect(api.refreshClaudePluginMarketplaces).toHaveBeenCalledTimes(1),
+  );
+  expect(await screen.findByText(/发现 1 个可更新/)).toBeInTheDocument();
+  expect(screen.getByText("可更新 → v15.7.0")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "全部更新（1 个）" })).toBeInTheDocument();
+});
+
+test("a marketplace refresh failure still compares the cached catalog", async () => {
+  vi.mocked(api.listClaudePlugins).mockResolvedValue([plugin()]);
+  vi.mocked(api.refreshClaudePluginMarketplaces).mockRejectedValue("连不上 GitHub");
+  vi.mocked(api.checkClaudePluginUpdates).mockResolvedValue({
+    checkedAt: 1,
+    updates: [],
+    upToDate: ["claude-mem@thedotmack"],
+    unknown: [],
+  });
+
+  render(<PluginsPanel />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "检查更新" }));
+  expect(await screen.findByText(/市场刷新失败，以下按本地目录比对/)).toBeInTheDocument();
+  expect(await screen.findByText("已安装的插件都是最新版本。")).toBeInTheDocument();
+});
+
+test("batch update applies every available plugin and clears the badges", async () => {
+  vi.mocked(api.listClaudePlugins).mockResolvedValue([plugin()]);
+  vi.mocked(api.checkClaudePluginUpdates).mockResolvedValue({
+    checkedAt: 1,
+    updates: [
+      {
+        id: "claude-mem@thedotmack",
+        name: "claude-mem",
+        installedVersion: "15.6.0",
+        latestVersion: "15.7.0",
+        updateAvailable: true,
+      },
+    ],
+    upToDate: [],
+    unknown: [],
+  });
+  vi.mocked(api.updateClaudePlugin).mockResolvedValue(ok("已更新"));
+
+  render(<PluginsPanel />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "检查更新" }));
+  fireEvent.click(await screen.findByRole("button", { name: "全部更新（1 个）" }));
+  fireEvent.click(await screen.findByRole("button", { name: "更新 1 个" }));
+
+  await waitFor(() =>
+    expect(api.updateClaudePlugin).toHaveBeenCalledWith("claude-mem@thedotmack"),
+  );
+  expect(await screen.findByText(/更新完成：已更新 1 个/)).toBeInTheDocument();
+  expect(screen.queryByText("可更新 → v15.7.0")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /^全部更新/ })).not.toBeInTheDocument();
 });
 
 test("project_scoped_plugins_are_marked_read_only", async () => {

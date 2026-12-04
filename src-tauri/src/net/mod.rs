@@ -117,6 +117,24 @@ impl ProxyConfig {
         Ok(parsed)
     }
 
+    /// 供外部命令（git / gh / CLI 子进程）使用的代理环境变量；未启用时返回空，
+    /// 沿用它自己的环境，不强行清空用户已有的代理配置。
+    pub fn env_pairs(&self) -> Result<Vec<(&'static str, String)>, AppError> {
+        if !self.is_enabled() {
+            return Ok(Vec::new());
+        }
+        let url = self.url_with_auth()?.to_string();
+        // 大小写都写：curl / git 在不同平台读取的变量名不完全一致。
+        Ok(vec![
+            ("HTTPS_PROXY", url.clone()),
+            ("https_proxy", url.clone()),
+            ("HTTP_PROXY", url.clone()),
+            ("http_proxy", url.clone()),
+            ("ALL_PROXY", url.clone()),
+            ("all_proxy", url),
+        ])
+    }
+
     /// 返回可直接挂到 reqwest 客户端上的代理；直连时为 None。
     pub fn proxy(&self) -> Result<Option<reqwest::Proxy>, AppError> {
         if !self.is_enabled() {
@@ -530,6 +548,25 @@ mod tests {
                 "{branch}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_config_exports_env_for_child_processes() {
+        let direct = ProxyConfig::default();
+        assert!(direct.env_pairs().unwrap().is_empty());
+
+        let auth = ProxyConfig::new(
+            Some("http://127.0.0.1:7890".into()),
+            Some("me".into()),
+            Some("p@ss".into()),
+            true,
+        );
+        let pairs = auth.env_pairs().unwrap();
+        let https = pairs
+            .iter()
+            .find(|(key, _)| *key == "HTTPS_PROXY")
+            .expect("必须导出 HTTPS_PROXY");
+        assert_eq!(https.1, "http://me:p%40ss@127.0.0.1:7890/");
     }
 
     #[test]

@@ -11,14 +11,28 @@
 //! CLI 的 stdin 不是 TTY 时这类插件会立刻失败，错误会原样显示，不会代用户同意。
 
 use crate::error::AppError;
+use crate::net::ProxyConfig;
 use crate::process::hidden_command;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Mutex;
 
 /// 同一时刻只跑一个写操作，避免两个安装/切换交错改插件目录。
 static ACTION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Claude Code 把个人 skills 目录当作隐式市场（`skills-dir`）暴露给 `plugin list`。
+/// 这些条目是 Skills 页管理的资产，不是市场里的插件；混在插件列表里会让人误以为
+/// 要在这里启停或卸载，所以读取时直接过滤，交给 Skills 页处理。
+const SKILLS_DIR_MARKETPLACE: &str = "skills-dir";
+
+fn is_skills_dir_id(id: &str) -> bool {
+    id.split_once('@')
+        .is_some_and(|(_, marketplace)| marketplace == SKILLS_DIR_MARKETPLACE)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +68,30 @@ pub struct PluginActionOutcome {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUpdateInfo {
+    pub id: String,
+    pub name: String,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCheckReport {
+    pub checked_at: i64,
+    /// 市场目录版本高于已安装版本的插件。
+    pub updates: Vec<PluginUpdateInfo>,
+    /// 已安装且已是最新。
+    pub up_to_date: Vec<String>,
+    /// 查不到目录版本或版本号不可比较，不能判断。
+    pub unknown: Vec<PluginUpdateInfo>,
+}
+
 pub fn list_plugins() -> Result<Vec<PluginEntry>, AppError> {
     let value = run_claude_json(&["plugin", "list", "--json"])?;
     parse_plugins(&value)
@@ -64,79 +102,303 @@ pub fn list_marketplaces() -> Result<Vec<PluginMarketplace>, AppError> {
     parse_marketplaces(&value)
 }
 
+/// 只读检查更新：CLI 没有独立的检查命令，`list --available` 也不列已安装插件、
+/// 不带版本，所以读各市场本地的 `.claude-plugin/marketplace.json` 与已安装版本比对。
+/// 该文件由市场刷新更新；检查本身不应用任何更新，联网刷新由调用方先做。
+pub fn check_updates() -> Result<PluginCheckReport, AppError> {
+    let installed = list_plugins()?;
+    let markets = list_marketplaces()?;
+    let mut latest: HashMap<String, String> = HashMap::new();
+    let mut unreadable_markets: HashSet<String> = HashSet::new();
+    for market in &markets {
+        let Some(location) = market.install_location.as_deref() else {
+            unreadable_markets.insert(market.name.clone());
+            continue;
+        };
+        match read_marketplace_versions(Path::new(location)) {
+            Ok(versions) => {
+                for (name, version) in versions {
+                    latest.insert(format!("{name}@{}", market.name), version);
+                }
+            }
+            Err(_) => {
+                unreadable_markets.insert(market.name.clone());
+            }
+        }
+    }
+    Ok(build_check_report(installed, &latest, &unreadable_markets))
+}
+
+/// 读一个市场清单里的插件版本；清单缺失或格式不对都算这个市场不可用。
+fn read_marketplace_versions(dir: &Path) -> Result<Vec<(String, String)>, AppError> {
+    let manifest = dir.join(".claude-plugin").join("marketplace.json");
+    let text = std::fs::read_to_string(&manifest)?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        AppError::Plugin(format!("无法解析市场清单 {}：{error}", manifest.display()))
+    })?;
+    let plugins = value
+        .get("plugins")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AppError::Plugin(format!("市场清单缺少 plugins：{}", manifest.display()))
+        })?;
+    Ok(plugins
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?;
+            let version = item.get("version").and_then(Value::as_str)?;
+            Some((name.to_string(), version.to_string()))
+        })
+        .collect())
+}
+
+fn build_check_report(
+    installed: Vec<PluginEntry>,
+    latest: &HashMap<String, String>,
+    unreadable_markets: &HashSet<String>,
+) -> PluginCheckReport {
+    let mut report = PluginCheckReport {
+        checked_at: chrono::Utc::now().timestamp_millis(),
+        updates: Vec::new(),
+        up_to_date: Vec::new(),
+        unknown: Vec::new(),
+    };
+    // 同一个插件可能同时装在多个 scope，按 id 只检查一次，避免重复更新。
+    let mut seen = HashSet::new();
+    for plugin in installed {
+        let id = plugin.id.as_str();
+        if is_skills_dir_id(id) || !seen.insert(plugin.id.clone()) {
+            continue;
+        }
+        let marketplace = id.split_once('@').map(|(_, market)| market).unwrap_or("");
+        let Some(current) = plugin.version.as_deref() else {
+            report.unknown.push(update_info(
+                id,
+                &plugin.name,
+                plugin.version.clone(),
+                latest.get(id).cloned(),
+                false,
+                Some("安装记录没有版本号"),
+            ));
+            continue;
+        };
+        let Some(latest_version) = latest.get(id) else {
+            report.unknown.push(update_info(
+                id,
+                &plugin.name,
+                plugin.version.clone(),
+                None,
+                false,
+                Some(if unreadable_markets.contains(marketplace) {
+                    "市场清单读取失败，无法判断"
+                } else {
+                    "市场清单里没有可用版本（可能已下架或未声明版本）"
+                }),
+            ));
+            continue;
+        };
+        match compare_versions(latest_version, current) {
+            Some(Ordering::Greater) => report.updates.push(update_info(
+                id,
+                &plugin.name,
+                plugin.version.clone(),
+                Some(latest_version.clone()),
+                true,
+                None,
+            )),
+            Some(_) => report.up_to_date.push(plugin.id.clone()),
+            None => report.unknown.push(update_info(
+                id,
+                &plugin.name,
+                plugin.version.clone(),
+                Some(latest_version.clone()),
+                false,
+                Some("版本号不是点分数字，无法比较"),
+            )),
+        }
+    }
+
+    // CLI 输出顺序不稳定；按 id 排序，界面里的条目次序才稳定。
+    report.updates.sort_by(|left, right| left.id.cmp(&right.id));
+    report.unknown.sort_by(|left, right| left.id.cmp(&right.id));
+    report.up_to_date.sort();
+    report
+}
+
+fn update_info(
+    id: &str,
+    name: &str,
+    installed_version: Option<String>,
+    latest_version: Option<String>,
+    update_available: bool,
+    note: Option<&str>,
+) -> PluginUpdateInfo {
+    PluginUpdateInfo {
+        id: id.to_string(),
+        name: name.to_string(),
+        installed_version,
+        latest_version,
+        update_available,
+        note: note.map(str::to_string),
+    }
+}
+
+/// 只按点分数字比较（`17.2.10` > `17.2.2`）；带预发布/构建后缀的版本返回 None，
+/// 由调用方标成「无法判断」，不做猜测。
+fn compare_versions(left: &str, right: &str) -> Option<Ordering> {
+    fn parse(text: &str) -> Option<Vec<u64>> {
+        let text = text
+            .trim()
+            .trim_start_matches(|ch| ch == 'v' || ch == 'V');
+        let mut parts = Vec::new();
+        for part in text.split('.') {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            parts.push(part.parse().ok()?);
+        }
+        (!parts.is_empty()).then_some(parts)
+    }
+
+    let left = parse(left)?;
+    let right = parse(right)?;
+    for index in 0..left.len().max(right.len()) {
+        let left = left.get(index).copied().unwrap_or(0);
+        let right = right.get(index).copied().unwrap_or(0);
+        match left.cmp(&right) {
+            Ordering::Equal => {}
+            other => return Some(other),
+        }
+    }
+    Some(Ordering::Equal)
+}
+
+/// 插件安装目录：每次现问 CLI 要列表，前端只传 id，不接受任意路径。
+pub fn plugin_install_path(id: &str) -> Result<PathBuf, AppError> {
+    validate_plugin_id(id)?;
+    let path = list_plugins()?
+        .into_iter()
+        .filter(|plugin| plugin.id == id)
+        .find_map(|plugin| plugin.install_path)
+        .ok_or_else(|| AppError::NotFound(format!("插件没有安装目录：{id}")))?;
+    existing_dir(PathBuf::from(path))
+}
+
+/// 市场本地副本目录（`claude plugin marketplace list` 的 `installLocation`）。
+pub fn marketplace_install_path(name: &str) -> Result<PathBuf, AppError> {
+    validate_marketplace_name(name)?;
+    let path = list_marketplaces()?
+        .into_iter()
+        .filter(|marketplace| marketplace.name == name)
+        .find_map(|marketplace| marketplace.install_location)
+        .ok_or_else(|| AppError::NotFound(format!("市场没有本地目录：{name}")))?;
+    existing_dir(PathBuf::from(path))
+}
+
+/// CLI 给的路径可能已被清理；不存在的目录直接报错，别让 explorer 静默失败。
+fn existing_dir(path: PathBuf) -> Result<PathBuf, AppError> {
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err(AppError::NotFound(format!(
+            "目录不存在：{}",
+            path.display()
+        )))
+    }
+}
+
 /// 安装到 user scope。不传 `-y`：市场声明的安装命令必须由用户亲自确认；
 /// 由 CLI 失败并返回原因，本应用不代为同意。
-pub fn install_plugin(id: &str) -> Result<PluginActionOutcome, AppError> {
+pub fn install_plugin(id: &str, proxy: &ProxyConfig) -> Result<PluginActionOutcome, AppError> {
     validate_plugin_id(id)?;
-    run_user_action(&["plugin", "install", id, "--scope", "user", "--json"])
+    run_user_action(
+        &["plugin", "install", id, "--scope", "user", "--json"],
+        Some(proxy),
+    )
 }
 
 /// 只从 user scope 卸载；`--keep-data` 保留插件持久化目录，便于重装恢复。
 pub fn uninstall_plugin(id: &str) -> Result<PluginActionOutcome, AppError> {
     validate_plugin_id(id)?;
-    run_user_action(&[
-        "plugin",
-        "uninstall",
-        id,
-        "--scope",
-        "user",
-        "--keep-data",
-        "--json",
-    ])
+    run_user_action(
+        &[
+            "plugin",
+            "uninstall",
+            id,
+            "--scope",
+            "user",
+            "--keep-data",
+            "--json",
+        ],
+        None,
+    )
 }
 
 pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<PluginActionOutcome, AppError> {
     validate_plugin_id(id)?;
     let verb = if enabled { "enable" } else { "disable" };
-    run_user_action(&["plugin", verb, id, "--scope", "user", "--json"])
+    run_user_action(&["plugin", verb, id, "--scope", "user", "--json"], None)
 }
 
-pub fn update_plugin(id: &str) -> Result<PluginActionOutcome, AppError> {
+pub fn update_plugin(id: &str, proxy: &ProxyConfig) -> Result<PluginActionOutcome, AppError> {
     validate_plugin_id(id)?;
     let _guard = action_guard()?;
-    let value = run_claude_action(&["plugin", "update", id, "--scope", "user", "--json"])?;
+    let value = run_claude_action(
+        &["plugin", "update", id, "--scope", "user", "--json"],
+        Some(proxy),
+    )?;
     let up_to_date = value.get("updateOutcome").and_then(Value::as_str) == Some("up_to_date");
     Ok(action_outcome(&value, !up_to_date))
 }
 
 /// 添加市场到 user scope。来源会被 Claude Code clone 到本地，必须由用户确认后再调用。
-pub fn add_marketplace(source: &str) -> Result<PluginActionOutcome, AppError> {
+pub fn add_marketplace(source: &str, proxy: &ProxyConfig) -> Result<PluginActionOutcome, AppError> {
     let source = validate_marketplace_source(source)?;
-    run_user_action(&[
-        "plugin",
-        "marketplace",
-        "add",
-        &source,
-        "--scope",
-        "user",
-        "--json",
-    ])
+    run_user_action(
+        &[
+            "plugin",
+            "marketplace",
+            "add",
+            &source,
+            "--scope",
+            "user",
+            "--json",
+        ],
+        Some(proxy),
+    )
 }
 
 /// 只移除 user scope 的声明；已安装的插件不会被卸载。
 pub fn remove_marketplace(name: &str) -> Result<PluginActionOutcome, AppError> {
     validate_marketplace_name(name)?;
-    run_user_action(&[
-        "plugin",
-        "marketplace",
-        "remove",
-        name,
-        "--scope",
-        "user",
-        "--json",
-    ])
+    run_user_action(
+        &[
+            "plugin",
+            "marketplace",
+            "remove",
+            name,
+            "--scope",
+            "user",
+            "--json",
+        ],
+        None,
+    )
 }
 
 /// 写操作的公共外壳：加锁 → 执行 → 统一 outcome。
 /// 锁是并发安全不变量，不能靠每个动作各抄一份来维持。
-fn run_user_action(args: &[&str]) -> Result<PluginActionOutcome, AppError> {
+/// `proxy` 只给会联网的动作（安装/更新/添加市场）；其余动作不读代理配置。
+fn run_user_action(
+    args: &[&str],
+    proxy: Option<&ProxyConfig>,
+) -> Result<PluginActionOutcome, AppError> {
     let _guard = action_guard()?;
-    let value = run_claude_action(args)?;
+    let value = run_claude_action(args, proxy)?;
     Ok(action_outcome(&value, true))
 }
 
 /// 逐个刷新市场目录；一个失败不影响其余，最后把失败汇总成错误。
-pub fn refresh_marketplaces() -> Result<PluginActionOutcome, AppError> {
+pub fn refresh_marketplaces(proxy: &ProxyConfig) -> Result<PluginActionOutcome, AppError> {
     let _guard = action_guard()?;
     let markets = list_marketplaces()?;
     if markets.is_empty() {
@@ -148,13 +410,10 @@ pub fn refresh_marketplaces() -> Result<PluginActionOutcome, AppError> {
 
     let mut failures = Vec::new();
     for market in &markets {
-        if let Err(error) = run_claude_action(&[
-            "plugin",
-            "marketplace",
-            "update",
-            &market.name,
-            "--json",
-        ]) {
+        if let Err(error) = run_claude_action(
+            &["plugin", "marketplace", "update", &market.name, "--json"],
+            Some(proxy),
+        ) {
             failures.push(format!("{}：{error}", market.name));
         }
     }
@@ -231,9 +490,16 @@ fn action_outcome(value: &Value, changed: bool) -> PluginActionOutcome {
 }
 
 /// 执行 `claude ... --json` 并返回原始输出。参数走数组，不拼 shell。
-fn run_claude(args: &[&str]) -> Result<Output, AppError> {
-    let output = hidden_command("claude")
-        .args(args)
+/// 联网的动作把应用设置里的代理导出给子进程：CLI 用 git 拉市场，只认环境变量。
+fn run_claude(args: &[&str], proxy: Option<&ProxyConfig>) -> Result<Output, AppError> {
+    let mut command = hidden_command("claude");
+    command.args(args);
+    if let Some(proxy) = proxy {
+        for (key, value) in proxy.env_pairs()? {
+            command.env(key, value);
+        }
+    }
+    let output = command
         .output()
         .map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => {
@@ -261,7 +527,7 @@ fn run_claude(args: &[&str]) -> Result<Output, AppError> {
 
 /// 只读命令要求 stdout 是合法 JSON；空输出说明 CLI 行为异常，必须报错。
 fn run_claude_json(args: &[&str]) -> Result<Value, AppError> {
-    let output = run_claude(args)?;
+    let output = run_claude(args, None)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stdout = stdout.trim();
     if stdout.is_empty() {
@@ -279,8 +545,8 @@ fn run_claude_json(args: &[&str]) -> Result<Value, AppError> {
 }
 
 /// 写操作成功即可；`--json` 没有输出时按空结果处理。
-fn run_claude_action(args: &[&str]) -> Result<Value, AppError> {
-    let output = run_claude(args)?;
+fn run_claude_action(args: &[&str], proxy: Option<&ProxyConfig>) -> Result<Value, AppError> {
+    let output = run_claude(args, proxy)?;
     Ok(parse_json_result(&String::from_utf8_lossy(&output.stdout)))
 }
 
@@ -332,6 +598,9 @@ fn parse_plugin_entry(item: &Value) -> Option<PluginEntry> {
         .get("id")
         .or_else(|| item.get("pluginId"))
         .and_then(Value::as_str)?;
+    if is_skills_dir_id(id) {
+        return None;
+    }
     let name = id
         .split_once('@')
         .map(|(name, _)| name)
@@ -437,6 +706,26 @@ mod tests {
         assert!(parse_plugins(&value).unwrap().is_empty());
     }
 
+    /// `skills-dir` 是 Claude Code 给个人 skills 目录起的隐式市场：
+    /// 带 `.claude-plugin/plugin.json` 的 Skill 会被 CLI 当作插件报出来，这里必须滤掉。
+    #[test]
+    fn hides_skills_dir_entries_from_the_plugin_list() {
+        let value: Value = serde_json::from_str(
+            r#"[
+                {"id": "claude-mem@thedotmack", "version": "17.2.2"},
+                {
+                    "id": "video-shotcraft@skills-dir",
+                    "version": "1.0.0",
+                    "installPath": "C:\\Users\\me\\.claude\\skills\\video-shotcraft"
+                }
+            ]"#,
+        )
+        .unwrap();
+        let plugins = parse_plugins(&value).unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].id, "claude-mem@thedotmack");
+    }
+
     #[test]
     fn unexpected_output_shapes_are_errors_not_empty_lists() {
         let object = serde_json::json!({ "plugins": [] });
@@ -513,6 +802,77 @@ mod tests {
     }
 
     #[test]
+    fn compares_dotted_versions_numerically() {
+        assert_eq!(compare_versions("17.2.10", "17.2.2"), Some(Ordering::Greater));
+        assert_eq!(compare_versions("1.0", "1.0.0"), Some(Ordering::Equal));
+        assert_eq!(compare_versions("v2.0.0", "1.9.9"), Some(Ordering::Greater));
+        assert_eq!(compare_versions("1.0.0-beta", "1.0.0"), None);
+        assert_eq!(compare_versions("1.x", "1.0.0"), None);
+    }
+
+    fn plugin_entry(id: &str, version: Option<&str>) -> PluginEntry {
+        PluginEntry {
+            id: id.to_string(),
+            name: id.split_once('@').map_or(id, |(name, _)| name).to_string(),
+            version: version.map(str::to_string),
+            enabled: true,
+            scope: Some("user".into()),
+            project_path: None,
+            install_path: None,
+            manageable: true,
+        }
+    }
+
+    #[test]
+    fn reads_updates_from_the_marketplace_manifests() {
+        let installed = vec![
+            plugin_entry("claude-mem@thedotmack", Some("17.2.0")),
+            // 同一插件装在两个 scope：只检查一次。
+            plugin_entry("claude-mem@thedotmack", Some("17.2.0")),
+            plugin_entry("rust-analyzer-lsp@claude-plugins-official", Some("1.0.0")),
+            plugin_entry("future@market", Some("2.0.0")),
+            plugin_entry("video-shotcraft@skills-dir", Some("1.0.0")),
+        ];
+        let mut latest = HashMap::new();
+        latest.insert("claude-mem@thedotmack".to_string(), "17.2.2".to_string());
+        latest.insert(
+            "rust-analyzer-lsp@claude-plugins-official".to_string(),
+            "1.0.0".to_string(),
+        );
+
+        let report = build_check_report(installed, &latest, &HashSet::new());
+        assert_eq!(report.updates.len(), 1);
+        assert_eq!(report.updates[0].id, "claude-mem@thedotmack");
+        assert_eq!(
+            report.updates[0].latest_version.as_deref(),
+            Some("17.2.2")
+        );
+        assert!(report.updates[0].update_available);
+        assert_eq!(
+            report.up_to_date,
+            vec!["rust-analyzer-lsp@claude-plugins-official"]
+        );
+        assert_eq!(report.unknown.len(), 1);
+        assert_eq!(report.unknown[0].id, "future@market");
+        assert!(report.unknown[0].note.is_some());
+    }
+
+    #[test]
+    fn reads_versions_from_a_marketplace_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join(".claude-plugin");
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::write(
+            manifest.join("marketplace.json"),
+            r#"{"plugins":[{"name":"a","version":"1.2.3"},{"name":"b"}]}"#,
+        )
+        .unwrap();
+
+        let versions = read_marketplace_versions(dir.path()).unwrap();
+        assert_eq!(versions, vec![("a".to_string(), "1.2.3".to_string())]);
+    }
+
+    #[test]
     fn action_json_is_read_from_the_last_stdout_line() {
         let stdout = "Resolving marketplace...\nCloned repo\n{\"updateOutcome\":\"up_to_date\",\"message\":\"已是最新\"}";
         let value = parse_json_result(stdout);
@@ -532,5 +892,18 @@ mod tests {
             plugins.iter().all(|plugin| plugin.id.contains('@')),
             "插件 id 应带市场名：{plugins:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "需要本机安装 claude CLI"]
+    fn checks_updates_from_the_real_cli() {
+        let report = check_updates().expect("检查插件更新失败");
+        assert!(report.checked_at > 0);
+        // 本机两个已安装插件都在各自市场的清单里；读不到清单会落到 unknown。
+        assert!(report.unknown.is_empty(), "{:?}", report.unknown);
+        for update in &report.updates {
+            assert!(update.update_available);
+            assert!(update.latest_version.is_some(), "{update:?}");
+        }
     }
 }
