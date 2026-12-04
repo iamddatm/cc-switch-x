@@ -40,6 +40,7 @@ import { useAgents } from "../hooks/useAgents";
 import { useAssets } from "../hooks/useAssets";
 import { useDrift } from "../hooks/useDrift";
 import { useSkillUpdateCheck } from "../hooks/useSkillUpdateCheck";
+import { useSkillUpdateJob } from "../hooks/useSkillUpdateJob";
 import { api } from "../lib/api";
 import { parseSkill, type SkillForm } from "../lib/canonical";
 import { formatRelativeTime } from "../lib/format";
@@ -70,6 +71,9 @@ export const SKILL_USAGE_REFRESH_DAY_KEY = "cc-switch-x:skill-usage:lastAutoRefr
 /** 后端会话扫描结束事件：扫描分批落库，中途读索引只能拿到半成品。 */
 export const SESSIONS_SCANNED_EVENT = "sessions-scanned";
 
+/** 用户级中央库在后台更新任务里的作用域标识；项目级用项目 id。 */
+const UPDATE_SCOPE = "store";
+
 function localDayKey(date = new Date()): string {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
@@ -99,6 +103,7 @@ export function SkillsPanel() {
   const { items, error, loading, refresh } = useAssets("skill");
   const { agents, enabledAgents, refresh: refreshAgents } = useAgents();
   const skillCheck = useSkillUpdateCheck();
+  const updateJob = useSkillUpdateJob();
   const deployment = useDrift();
   const [view, setView] = useState<SkillView>("installed");
   const [discoverMounted, setDiscoverMounted] = useState(false);
@@ -134,7 +139,11 @@ export function SkillsPanel() {
   const [importing, setImporting] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [updateTargets, setUpdateTargets] = useState<string[] | null>(null);
-  const [updating, setUpdating] = useState(false);
+  /** 上次更新失败的项：留在页面里给出「重试」，不必重新走一遍检查与确认。 */
+  const [updateFailure, setUpdateFailure] = useState<{
+    ids: string[];
+    message: string;
+  } | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [pendingRepair, setPendingRepair] = useState(false);
   const [repairing, setRepairing] = useState(false);
@@ -181,6 +190,45 @@ export function SkillsPanel() {
     // 否则横幅会停在改动前的计数上，继续点名已经处理好的那条。
     void deployment.rescan();
   };
+  const updateRunning = updateJob.running && updateJob.scopeKey === UPDATE_SCOPE;
+
+  // 后台更新可能在面板卸载后跑完：结果留在模块缓存里，回到本页时一次性结算与播报。
+  const handledUpdateResult = useRef(0);
+  useEffect(() => {
+    const result = updateJob.result;
+    if (!result || result.scopeKey !== UPDATE_SCOPE) return;
+    if (handledUpdateResult.current === result.seq) return;
+    handledUpdateResult.current = result.seq;
+    updateJob.consume(UPDATE_SCOPE);
+    if (result.error) {
+      // 整批没有返回报告（网络、锁、写台账失败等）：原样保留目标，允许整批重试。
+      setUpdateFailure({ ids: result.ids, message: `更新失败：${result.error}` });
+    } else if (result.report) {
+      const report = result.report;
+      const failed = report.outcomes.filter((outcome) => outcome.status === "failed");
+      const succeeded = report.outcomes.length - failed.length;
+      setActionMessage(
+        `更新完成：成功 ${succeeded} 个${failed.length ? `，失败 ${failed.length} 个` : ""}。旧版本已备份到 backups/skills（保留最近 20 份）。`,
+      );
+      setUpdateFailure(
+        failed.length > 0
+          ? {
+              ids: failed.map((outcome) => outcome.id),
+              message: `更新失败 ${failed.length} 个：${failed
+                .map((outcome) => `${outcome.name}：${outcome.error ?? "更新失败"}`)
+                .join("；")}`,
+            }
+          : null,
+      );
+      dropUpdates(
+        report.outcomes
+          .filter((outcome) => outcome.status !== "failed")
+          .map((outcome) => outcome.id),
+      );
+      clear();
+    }
+    refreshAll();
+  }, [updateJob.result]);
 
   const rescanUnmanaged = async () => {
     setUnmanagedLoading(true);
@@ -381,41 +429,28 @@ export function SkillsPanel() {
   };
 
   const askUpdate = (ids: string[]) => {
-    if (ids.length > 0) setUpdateTargets(ids);
+    if (ids.length > 0 && !updateRunning) setUpdateTargets(ids);
   };
 
-  const runUpdate = async () => {
+  /** 确认即收起对话框；下载与落盘在后台继续，结果由上面的 effect 统一结算。 */
+  const runUpdate = () => {
     if (!updateTargets) return;
-    setUpdating(true);
+    const ids = updateTargets;
+    setUpdateTargets(null);
     setActionError(null);
     setActionMessage(null);
-    try {
-      const report = await api.updateSkills(updateTargets);
-      const failed = report.outcomes.filter((outcome) => outcome.status === "failed");
-      const succeeded = report.outcomes.length - failed.length;
-      setActionMessage(
-        `更新完成：成功 ${succeeded} 个${failed.length ? `，失败 ${failed.length} 个` : ""}。旧版本已备份到 backups/skills（保留最近 20 份）。`,
-      );
-      if (failed.length > 0) {
-        setActionError(
-          failed
-            .map((outcome) => `${outcome.name}：${outcome.error ?? "更新失败"}`)
-            .join("；"),
-        );
-      }
-      dropUpdates(
-        report.outcomes
-          .filter((outcome) => outcome.status !== "failed")
-          .map((outcome) => outcome.id),
-      );
-      clear();
-      refreshAll();
-    } catch (e) {
-      setActionError(String(e));
-    } finally {
-      setUpdating(false);
-      setUpdateTargets(null);
-    }
+    setUpdateFailure(null);
+    updateJob.start(UPDATE_SCOPE, ids, () => api.updateSkills(ids));
+  };
+
+  /** 重试只重跑上次失败的那几项：用户已经确认过这次的替换意图，不再二次弹框。 */
+  const retryUpdate = () => {
+    if (!updateFailure || updateRunning) return;
+    const ids = updateFailure.ids;
+    setUpdateFailure(null);
+    setActionError(null);
+    setActionMessage(null);
+    updateJob.start(UPDATE_SCOPE, ids, () => api.updateSkills(ids));
   };
 
   const confirmDelete = async () => {
@@ -481,7 +516,7 @@ export function SkillsPanel() {
     statusFilter !== "all" ||
     (repoChoices.allKeys.length > 0 && !allReposSelected);
   // 批量条与列头是同一件事的两个入口，忙碌口径必须一致：任一检查或更新在飞时两边都不给点。
-  const bulkBusy = batchBusy || checking || updating;
+  const bulkBusy = batchBusy || checking || updateRunning;
   const bulkColumn = {
     busy: bulkBusy,
     scopeNote: narrowed
@@ -590,7 +625,7 @@ export function SkillsPanel() {
               <Button
                 variant="primary"
                 onClick={() => askUpdate(updateIds)}
-                disabled={updating || pendingDelete}
+                disabled={updateRunning || pendingDelete}
               >
                 全部更新（{updatesCount} 个）
               </Button>
@@ -599,7 +634,7 @@ export function SkillsPanel() {
             <Button
               onClick={() => void checkUpdates()}
               loading={checking}
-              disabled={items.length === 0 || updating || pendingDelete}
+              disabled={items.length === 0 || updateRunning || pendingDelete}
             >
               <RefreshCw size={14} aria-hidden />
               检查更新
@@ -773,10 +808,26 @@ export function SkillsPanel() {
         </div>
       )}
 
-      {(error || actionError || checkError || actionMessage) && (
+      {(error || actionError || checkError || actionMessage || updateFailure) && (
         <FeedbackBar>
           {(error || actionError || checkError) && (
             <Notice tone="danger">{error ?? actionError ?? checkError}</Notice>
+          )}
+          {updateFailure && (
+            <Notice tone="danger">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="min-w-0">{updateFailure.message}</span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="shrink-0"
+                  disabled={updateRunning}
+                  onClick={retryUpdate}
+                >
+                  重试失败的 {updateFailure.ids.length} 个
+                </Button>
+              </div>
+            </Notice>
           )}
           {actionMessage && <Notice tone="success">{actionMessage}</Notice>}
         </FeedbackBar>
@@ -786,6 +837,11 @@ export function SkillsPanel() {
         {checking && (
           <Notice tone="info" className="mb-3">
             正在读取上游仓库并比对内容…
+          </Notice>
+        )}
+        {updateRunning && (
+          <Notice tone="info" className="mb-3">
+            正在后台更新 {updateJob.ids.length} 个 Skill…可以继续使用其他页面，完成后会在这里提示结果。
           </Notice>
         )}
         {checkReport && (
@@ -1081,14 +1137,16 @@ export function SkillsPanel() {
 
       <ConfirmDialog
         open={updateTargets !== null}
-        title={`更新 ${updateTargets?.length ?? 0} 个 Skill？`}
-        pending={updating}
-        confirmLabel={`更新 ${updateTargets?.length ?? 0} 个`}
+        title={`后台更新 ${updateTargets?.length ?? 0} 个 Skill？`}
+        confirmLabel={`后台更新 ${updateTargets?.length ?? 0} 个`}
         body={
           <div className="space-y-2">
             <p>
+              确认后对话框立即关闭，更新在后台继续，可以接着用其他页面；完成后会在这里提示结果。
+            </p>
+            <p>
               更新会用仓库里的内容整目录替换，本地改过的地方只保留在备份里
-              （backups/skills，保留最近 20 份）。
+              （backups/skills，保留最近 20 份）。失败的项可以直接重试。
             </p>
             {updateEntries.length > 0 && (
               <ul

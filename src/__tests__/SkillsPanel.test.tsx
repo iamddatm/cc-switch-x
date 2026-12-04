@@ -8,8 +8,9 @@ import {
 } from "../panels/SkillsPanel";
 import { api } from "../lib/api";
 import { resetSkillUpdateCheck } from "../hooks/useSkillUpdateCheck";
+import { resetSkillUpdateJob } from "../hooks/useSkillUpdateJob";
 import { agentStatus, capabilities } from "../test/agents";
-import type { SkillCheckReport, UnmanagedSkillReport } from "../types";
+import type { SkillCheckReport, SkillUpdateOutcome, UnmanagedSkillReport } from "../types";
 
 /** 打开「筛选」下拉并选中一项：多个单选组共用同一个入口。 */
 function chooseFilter(name: string) {
@@ -87,6 +88,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   eventBridge.handlers.clear();
   resetSkillUpdateCheck();
+  resetSkillUpdateJob();
   // 默认模拟「今天已经自动刷新过」，避免每个用例都触发会话扫描。
   localStorage.clear();
   localStorage.setItem(SKILL_USAGE_REFRESH_DAY_KEY, todayKey());
@@ -525,7 +527,7 @@ test("checks all skills and opens the update confirmation", async () => {
   const dialog = await screen.findByRole("alertdialog");
   expect(within(dialog).getByText("acme/demo")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "全部更新（1 个）" })).toBeInTheDocument();
-  fireEvent.click(within(dialog).getByRole("button", { name: "更新 1 个" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "后台更新 1 个" }));
   await waitFor(() => expect(api.updateSkills).toHaveBeenCalledWith(["demo"]));
 });
 
@@ -940,12 +942,93 @@ test("updating clears both the selection and the discovered update list", async 
 
   fireEvent.click(within(bar).getByRole("button", { name: "检查更新" }));
   const dialog = await screen.findByRole("alertdialog");
-  fireEvent.click(within(dialog).getByRole("button", { name: "更新 1 个" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "后台更新 1 个" }));
   await waitFor(() => expect(api.updateSkills).toHaveBeenCalledWith(["demo"]));
 
   // 更新成功后两笔账都要清：勾选（批量条）与「发现 N 个可更新」（全部更新按钮）。
-  expect(screen.queryByText("已选 1 个")).not.toBeInTheDocument();
+  await waitFor(() => expect(screen.queryByText("已选 1 个")).not.toBeInTheDocument());
   expect(screen.queryByRole("button", { name: /^全部更新/ })).not.toBeInTheDocument();
+});
+
+test("a background update survives the panel unmounting and reports on return", async () => {
+  let finish: (report: { outcomes: SkillUpdateOutcome[] }) => void = () => {};
+  vi.mocked(api.checkSkillUpdates).mockResolvedValue({
+    checkedAt: Date.now(),
+    updates: [
+      { id: "demo", name: "demo", currentHash: "h", remoteHash: "h2", missingLocal: false },
+    ],
+    upToDate: [],
+    skipped: [],
+    repoFailures: [],
+    skillFailures: [],
+  });
+  vi.mocked(api.updateSkills).mockReturnValue(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+
+  const first = render(<SkillsPanel />);
+  fireEvent.click(await screen.findByRole("button", { name: "检查更新" }));
+  const dialog = await screen.findByRole("alertdialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "后台更新 1 个" }));
+
+  // 确认即收起对话框，进度留在页面上；此时切走页面也不会中断任务。
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(await screen.findByText(/正在后台更新 1 个 Skill/)).toBeInTheDocument();
+  await waitFor(() => expect(api.updateSkills).toHaveBeenCalledWith(["demo"]));
+  first.unmount();
+
+  await act(async () => {
+    finish({ outcomes: [{ id: "demo", name: "demo", status: "updated", warnings: [] }] });
+  });
+
+  render(<SkillsPanel />);
+  expect(await screen.findByText(/更新完成：成功 1 个/)).toBeInTheDocument();
+});
+
+test("a failed background update can be retried without checking again", async () => {
+  vi.mocked(api.checkSkillUpdates).mockResolvedValue({
+    checkedAt: Date.now(),
+    updates: [
+      { id: "demo", name: "demo", currentHash: "h", remoteHash: "h2", missingLocal: false },
+    ],
+    upToDate: [],
+    skipped: [],
+    repoFailures: [],
+    skillFailures: [],
+  });
+  vi.mocked(api.updateSkills)
+    .mockResolvedValueOnce({
+      outcomes: [
+        {
+          id: "demo",
+          name: "demo",
+          status: "failed",
+          warnings: [],
+          error: "存储错误：IO 错误：拒绝访问。(os error 5)",
+        },
+      ],
+    })
+    .mockResolvedValueOnce({
+      outcomes: [{ id: "demo", name: "demo", status: "updated", warnings: [] }],
+    });
+
+  render(<SkillsPanel />);
+  fireEvent.click(await screen.findByRole("button", { name: "检查更新" }));
+  fireEvent.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", {
+      name: "后台更新 1 个",
+    }),
+  );
+
+  expect(await screen.findByText(/IO 错误：拒绝访问/)).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: "重试失败的 1 个" }));
+  await waitFor(() => expect(api.updateSkills).toHaveBeenCalledTimes(2));
+  expect(api.updateSkills).toHaveBeenLastCalledWith(["demo"]);
+
+  expect(await screen.findByText(/更新完成：成功 1 个/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /^重试失败的/ })).not.toBeInTheDocument();
 });
 
 test("deleting one selected skill keeps the others selected", async () => {

@@ -3,6 +3,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ProjectSkillsPanel } from "../panels/ProjectSkillsPanel";
 import { api } from "../lib/api";
+import { resetSkillUpdateJob } from "../hooks/useSkillUpdateJob";
 import { agentStatus } from "../test/agents";
 import type {
   ProjectDirMeta,
@@ -115,6 +116,7 @@ function viewWithOneSkill(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetSkillUpdateJob();
   // 矩阵列按 agent 展开，夹具里的 claude / qoder 两个目录要能对号入座。
   vi.mocked(api.listAgents).mockResolvedValue([
     agentStatus({ id: "claude", displayName: "Claude Code" }),
@@ -758,10 +760,51 @@ test("检查更新与更新走项目命令：只换真源，渲染留给同步",
   fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
   expect(await screen.findByText(/发现 1 个可更新/)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "全部更新（1 个）" }));
-  fireEvent.click(await screen.findByRole("button", { name: "更新 1 个" }));
+  fireEvent.click(await screen.findByRole("button", { name: "后台更新 1 个" }));
   await waitFor(() => expect(api.checkProjectSkillUpdates).toHaveBeenCalledWith("p1", undefined));
   await waitFor(() => expect(api.updateProjectSkills).toHaveBeenCalledWith("p1", ["gamma"]));
   expect(await screen.findByText(/只换了项目真源/)).toBeInTheDocument();
+});
+
+test("项目更新失败后可以只重试失败的项", async () => {
+  vi.mocked(api.listProjectSkills).mockResolvedValue(viewWithRows());
+  vi.mocked(api.checkProjectSkillUpdates).mockResolvedValue({
+    checkedAt: 1,
+    updates: [{ id: "gamma", name: "gamma", remoteHash: "h2", missingLocal: false }],
+    upToDate: [],
+    skipped: [],
+    repoFailures: [],
+    skillFailures: [],
+  });
+  vi.mocked(api.updateProjectSkills)
+    .mockResolvedValueOnce({
+      outcomes: [
+        {
+          id: "gamma",
+          name: "gamma",
+          status: "failed",
+          warnings: [],
+          error: "存储错误：IO 错误：拒绝访问。(os error 5)",
+        },
+      ],
+    })
+    .mockResolvedValueOnce({
+      outcomes: [{ id: "gamma", name: "gamma", status: "updated", warnings: [] }],
+    });
+
+  render(<ProjectSkillsPanel project={projectView()} />);
+  await screen.findByText("alpha");
+  fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+  expect(await screen.findByText(/发现 1 个可更新/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "全部更新（1 个）" }));
+  fireEvent.click(await screen.findByRole("button", { name: "后台更新 1 个" }));
+
+  expect(await screen.findByText(/IO 错误：拒绝访问/)).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: "重试失败的 1 个" }));
+  await waitFor(() => expect(api.updateProjectSkills).toHaveBeenCalledTimes(2));
+  expect(api.updateProjectSkills).toHaveBeenLastCalledWith("p1", ["gamma"]);
+  expect(await screen.findByText(/更新完成：成功 1 个/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /^重试失败的/ })).not.toBeInTheDocument();
 });
 
 test("发现 tab 复用同一个市场面板，落点选择器给的是项目目录", async () => {

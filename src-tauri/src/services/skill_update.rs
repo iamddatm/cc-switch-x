@@ -15,7 +15,7 @@ use crate::domain::skill_meta::{read_meta, write_meta, SkillMeta};
 use crate::domain::AssetType;
 use crate::error::AppError;
 use crate::net::archive::{self, ScannedSkill};
-use crate::net::{parse_github_input, RepoFetcher, RepoRef};
+use crate::net::{parse_github_input, FetchedRepo, RepoFetcher, RepoRef};
 use crate::services::project_scan;
 use crate::services::skill_source::{replace_dir, SkillItemFailure, SkillSink};
 use crate::store::project_checks::{ProjectCheckCache, ProjectSkillCheck};
@@ -24,6 +24,12 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+/// 同一批更新里并发下载的仓库数。归档下载是整批里最慢的一段，逐仓库串行会把
+/// 一次批量更新拖成 N 倍；同时开太多又容易触发 GitHub 限流，并同时占用多份解压目录。
+const REPO_FETCH_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -557,6 +563,58 @@ fn repo_of(key: &GroupKey) -> RepoRef {
     }
 }
 
+/// 并发预取各仓库归档，下载完成一组就交给 `handle` 串行处理。
+///
+/// 只有下载并发：`handle` 里的备份、换目录、写 `.meta.json` 与台账都共用同一个目的端，
+/// 并发写只会互相踩。按完成顺序处理还能让解压目录随用随丢，不会把整批仓库同时展开占满临时空间。
+fn with_fetched_groups<F, H>(
+    fetcher: &F,
+    groups: BTreeMap<GroupKey, Vec<Target>>,
+    mut handle: H,
+) where
+    F: RepoFetcher + Sync,
+    H: FnMut(&GroupKey, Vec<Target>, Result<FetchedRepo, String>),
+{
+    // 先把仓库坐标抄出来：worker 只读它，主线程仍独占 `groups` 里的目标列表。
+    let repo_refs: Vec<RepoRef> = groups.keys().map(repo_of).collect();
+    let mut pending: Vec<Option<(GroupKey, Vec<Target>)>> = groups.into_iter().map(Some).collect();
+    if pending.is_empty() {
+        return;
+    }
+    let total = pending.len();
+    let workers = REPO_FETCH_CONCURRENCY.min(total);
+    let cursor = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        // 有界队列：下载完但还没轮到的归档最多 `workers` 份，不会把整批仓库同时解压到临时区。
+        let (sender, receiver) = mpsc::sync_channel(workers);
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let repo_refs = &repo_refs;
+            let cursor = &cursor;
+            scope.spawn(move || loop {
+                let index = cursor.fetch_add(1, Ordering::Relaxed);
+                if index >= total {
+                    break;
+                }
+                let result = fetcher
+                    .fetch(&repo_refs[index])
+                    .map_err(|error| error.to_string());
+                if sender.send((index, result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(sender);
+
+        while let Ok((index, result)) = receiver.recv() {
+            if let Some((key, targets)) = pending[index].take() {
+                handle(&key, targets, result);
+            }
+        }
+    });
+}
+
 fn scan_repo(root: &Path) -> Result<Vec<ScannedSkill>, AppError> {
     archive::scan_skills(root, 2_000)
 }
@@ -661,7 +719,7 @@ fn readme_matches(url: &str, relative_path: &str) -> bool {
     }
 }
 
-pub fn check<F: RepoFetcher>(
+pub fn check<F: RepoFetcher + Sync>(
     mut sink: UpdateSink<'_>,
     fetcher: &F,
     ids: Option<&[String]>,
@@ -676,12 +734,10 @@ pub fn check<F: RepoFetcher>(
         skill_failures: Vec::new(),
     };
 
-    for (key, group) in group_targets(targets) {
-        let repo = repo_of(&key);
-        let fetched = match fetcher.fetch(&repo) {
+    with_fetched_groups(fetcher, group_targets(targets), |key, group, fetched| {
+        let fetched = match fetched {
             Ok(fetched) => fetched,
-            Err(error) => {
-                let message = error.to_string();
+            Err(message) => {
                 report.repo_failures.push(SkillRepoFailure {
                     repo: format!("{}/{}", key.owner, key.name),
                     branch: key.branch.clone(),
@@ -697,7 +753,7 @@ pub fn check<F: RepoFetcher>(
                         });
                     }
                 }
-                continue;
+                return;
             }
         };
         let scanned = match scan_repo(fetched.dir.path()) {
@@ -724,7 +780,7 @@ pub fn check<F: RepoFetcher>(
                         });
                     }
                 }
-                continue;
+                return;
             }
         };
 
@@ -807,15 +863,18 @@ pub fn check<F: RepoFetcher>(
                 report.up_to_date.push(target.id.clone());
             }
         }
-    }
+    });
 
+    // 并发下载让完成顺序不确定：结果按 id 排序，弹窗与提示里的条目顺序才稳定。
+    report.updates.sort_by(|left, right| left.id.cmp(&right.id));
+    report.up_to_date.sort();
     report.skill_failures = skill_failures;
     // 中央库分支已经逐条写进 .meta.json；项目分支的检查状态全在内存里，这里落盘。
     sink.flush_checks()?;
     Ok(report)
 }
 
-pub fn update<F: RepoFetcher>(
+pub fn update<F: RepoFetcher + Sync>(
     mut sink: UpdateSink<'_>,
     fetcher: &F,
     ids: &[String],
@@ -843,12 +902,10 @@ pub fn update<F: RepoFetcher>(
         });
     }
 
-    for (key, group) in group_targets(targets) {
-        let repo = repo_of(&key);
-        let fetched = match fetcher.fetch(&repo) {
+    with_fetched_groups(fetcher, group_targets(targets), |_key, group, fetched| {
+        let fetched = match fetched {
             Ok(fetched) => fetched,
-            Err(error) => {
-                let message = error.to_string();
+            Err(message) => {
                 for target in group {
                     let suffix = sink
                         .record_check(&target, None, None, None, None, Some(&message))
@@ -857,7 +914,7 @@ pub fn update<F: RepoFetcher>(
                         .unwrap_or_default();
                     outcomes.push(failed(&target, format!("{message}{suffix}"), None));
                 }
-                continue;
+                return;
             }
         };
         let scanned = match scan_repo(fetched.dir.path()) {
@@ -879,7 +936,7 @@ pub fn update<F: RepoFetcher>(
                         .unwrap_or_default();
                     outcomes.push(failed(&target, format!("{message}{suffix}"), None));
                 }
-                continue;
+                return;
             }
         };
         for target in group {
@@ -891,7 +948,10 @@ pub fn update<F: RepoFetcher>(
                 &scanned,
             ));
         }
-    }
+    });
+
+    // 下载完成顺序不确定，结果按 id 排序后返回，失败项在提示里的先后才稳定。
+    outcomes.sort_by(|left, right| left.id.cmp(&right.id));
 
     // 台账只在真有更新时重写：空跑不该给用户的 git diff 添一行 updatedAt。
     let changed = outcomes.iter().any(|outcome| outcome.status == "updated");
@@ -1032,6 +1092,7 @@ mod tests {
     use crate::store::project_checks::ProjectCheckCache;
     use crate::store::Store;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tempfile::tempdir;
 
     struct FakeFetcher {
@@ -1146,6 +1207,76 @@ mod tests {
 
         let second = update(store_sink(&store, &home), &fetcher, &["demo".to_string()]).unwrap();
         assert_eq!(second.outcomes[0].status, "upToDate");
+    }
+
+    /// 记录同时在跑的下载数：两个仓库都慢 50ms，串行时峰值只会是 1。
+    struct OverlapFetcher {
+        fixture: PathBuf,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+    }
+
+    impl RepoFetcher for OverlapFetcher {
+        fn fetch(&self, _repo: &RepoRef) -> Result<crate::net::FetchedRepo, AppError> {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let dir = tempdir()?;
+            copy_dir(&self.fixture, dir.path())?;
+            Ok(crate::net::FetchedRepo {
+                dir,
+                branch: "main".into(),
+                commit_sha: None,
+            })
+        }
+    }
+
+    #[test]
+    fn update_fetches_different_repos_concurrently() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path().join("store")).unwrap();
+        let home = dir.path().join("home");
+        seed_skill(&store, "v1");
+        // 第二个 Skill 来自另一个仓库。
+        let second = store.asset_dir(AssetType::Skill).join("demo-two");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("SKILL.md"), "---\nname: Demo Two\n---\nv1\n").unwrap();
+        write_meta(
+            &second,
+            &SkillMeta {
+                repo_owner: Some("acme".into()),
+                repo_name: Some("other".into()),
+                repo_branch: Some("main".into()),
+                source_directory: Some("demo".into()),
+                source_kind: Some(SkillSourceKind::CcSwitch),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let fetcher = OverlapFetcher {
+            fixture: remote_fixture(&dir.path().join("remote"), "v2"),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+        };
+        let report = update(
+            store_sink(&store, &home),
+            &fetcher,
+            &["demo".to_string(), "demo-two".to_string()],
+        )
+        .unwrap();
+
+        assert!(
+            report.outcomes.iter().all(|outcome| outcome.status == "updated"),
+            "{:?}",
+            report.outcomes
+        );
+        assert!(
+            fetcher.max_active.load(Ordering::SeqCst) >= 2,
+            "两个仓库的下载应当并发，实际峰值 {}",
+            fetcher.max_active.load(Ordering::SeqCst)
+        );
     }
 
     #[test]
