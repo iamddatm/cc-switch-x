@@ -494,7 +494,38 @@ pub fn settings_path() -> Result<PathBuf, SettingsError> {
 }
 
 pub fn load() -> Result<AppSettings, SettingsError> {
-    load_from(&settings_path()?)
+    load_or_recover_from(&settings_path()?)
+}
+
+/// 启动路径专用：设置文件能读但解析失败时，先把原文件改名保留，再用默认值启动。
+/// 读改写路径（导入账号、切换设置）仍用 `load_from`，解析失败就报错，
+/// 绝不让默认值覆盖用户文件。
+pub fn load_or_recover_from(path: &Path) -> Result<AppSettings, SettingsError> {
+    match load_from(path) {
+        Ok(settings) => Ok(settings),
+        Err(SettingsError::Json(error)) => {
+            preserve_unreadable(path, &error)?;
+            Ok(AppSettings::default())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// 把损坏的设置文件改名到同目录的 `.unreadable-<时间戳>`；改名失败时返回错误，
+/// 宁可启动失败也不能让后续保存覆盖原文件。
+fn preserve_unreadable(path: &Path, error: &serde_json::Error) -> Result<(), SettingsError> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
+    let backup = path.with_file_name(format!("{file_name}.unreadable-{stamp}"));
+    std::fs::rename(path, &backup)?;
+    eprintln!(
+        "设置文件解析失败，已保留为 {}，本次使用默认设置：{error}",
+        backup.display()
+    );
+    Ok(())
 }
 
 pub fn load_from(path: &Path) -> Result<AppSettings, SettingsError> {
@@ -712,6 +743,44 @@ mod tests {
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{not json").unwrap();
         assert!(load_from(&path).is_err());
+    }
+
+    #[test]
+    fn broken_settings_are_preserved_and_defaults_are_used() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{not json").unwrap();
+
+        let settings = load_or_recover_from(&path).unwrap();
+
+        assert_eq!(settings, AppSettings::default());
+        assert!(
+            !path.exists(),
+            "损坏文件必须改名，否则后续保存会覆盖原内容"
+        );
+        let preserved: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".unreadable-")
+            })
+            .collect();
+        assert_eq!(preserved.len(), 1, "必须保留一份原文件");
+        assert_eq!(
+            std::fs::read_to_string(preserved[0].path()).unwrap(),
+            "{not json"
+        );
+    }
+
+    #[test]
+    fn missing_settings_file_needs_no_recovery_copy() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(load_or_recover_from(&path).unwrap(), AppSettings::default());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
