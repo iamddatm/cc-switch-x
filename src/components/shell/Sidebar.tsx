@@ -117,14 +117,18 @@ function SidebarGroup({
   );
 }
 
-/** 资产里项目范围只支持 Skills；其余资产保持入口但禁用，提示它只在全局可用。 */
-const PROJECT_DISABLED_PANES = new Set<Pane>([
+/**
+ * 项目范围只支持 Skills；其余全局面板保持入口但禁用，提示它只在全局可用。
+ * `AppShell` 用同一份集合把误入的 pane 弹回 Skills，避免两处清单各写一份后失同步。
+ */
+export const GLOBAL_ONLY_PANES = new Set<Pane>([
   "mcp",
   "prompt",
   "command",
   "rule",
   "subagent",
   "hook",
+  "plugins",
 ]);
 
 export function Sidebar({
@@ -152,6 +156,7 @@ export function Sidebar({
   onRemoveProject: (id: string) => void;
   onRelocateProject: (id: string) => void;
 }) {
+  const disabledPanes = scope === "project" ? GLOBAL_ONLY_PANES : undefined;
   return (
     <nav
       aria-label="主导航"
@@ -176,7 +181,7 @@ export function Sidebar({
           pane={pane}
           onSelect={onSelect}
           hasUpdate={hasUpdate}
-          disabledPanes={scope === "project" ? PROJECT_DISABLED_PANES : undefined}
+          disabledPanes={disabledPanes}
         />
         <SidebarGroup
           label="工具"
@@ -185,6 +190,7 @@ export function Sidebar({
           onSelect={onSelect}
           hasUpdate={hasUpdate}
           className="mt-3"
+          disabledPanes={disabledPanes}
         />
       </div>
       <div className="shrink-0 border-t border-border px-2 py-2">

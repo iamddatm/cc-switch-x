@@ -11,7 +11,7 @@ import { EmptyState } from "../ui/EmptyState";
 import { Notice } from "../ui/Notice";
 import { PageHeader } from "../ui/PageHeader";
 import { DriftStatusBar } from "./DriftStatusBar";
-import { Sidebar } from "./Sidebar";
+import { GLOBAL_ONLY_PANES, Sidebar } from "./Sidebar";
 import { TitleBar } from "./TitleBar";
 import { AgentsPanel } from "../../panels/AgentsPanel";
 import { BackupsPanel } from "../../panels/BackupsPanel";
@@ -29,17 +29,6 @@ import { SkillsPanel } from "../../panels/SkillsPanel";
 import { SubagentsPanel } from "../../panels/SubagentsPanel";
 
 const SCOPE_STORAGE_KEY = "ccswitchx.scope";
-
-/** 项目范围只有 Skills 是项目级资产；停在这些 pane 上时自动跳到 Skills。会话仍可见，但按当前项目过滤。 */
-const GLOBAL_ONLY_PANES = new Set<Pane>([
-  "mcp",
-  "prompt",
-  "command",
-  "rule",
-  "subagent",
-  "hook",
-  "plugins",
-]);
 
 function ProjectEmptyState({ onAdd }: { onAdd: () => void }) {
   return (
@@ -72,6 +61,7 @@ export function AppShell() {
     localStorage.setItem(SCOPE_STORAGE_KEY, next);
   }, []);
 
+  // 项目范围只有 Skills 是项目级资产；停在全局面板上时自动跳到 Skills。会话仍可见，但按当前项目过滤。
   useEffect(() => {
     if (scope === "project" && GLOBAL_ONLY_PANES.has(pane)) setPane("skill");
   }, [pane, scope]);

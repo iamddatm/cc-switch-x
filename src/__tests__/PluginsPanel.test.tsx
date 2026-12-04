@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { PluginsPanel } from "../panels/PluginsPanel";
 import { api } from "../lib/api";
-import type { PluginEntry, PluginMarketplace } from "../types";
+import type { PluginActionOutcome, PluginEntry, PluginMarketplace } from "../types";
 
 vi.mock("../lib/api", () => ({
   api: {
@@ -22,16 +22,18 @@ function plugin(overrides: Partial<PluginEntry> = {}): PluginEntry {
   return {
     id: "claude-mem@thedotmack",
     name: "claude-mem",
-    marketplace: "thedotmack",
     version: "15.6.0",
     enabled: true,
     scope: "user",
     projectPath: null,
     installPath: "C:/Users/me/.claude/plugins/cache/thedotmack/claude-mem/15.6.0",
-    updatedAt: "2026-10-30T01:54:06.132Z",
     manageable: true,
     ...overrides,
   };
+}
+
+function ok(message: string): PluginActionOutcome {
+  return { changed: true, message };
 }
 
 function marketplace(overrides: Partial<PluginMarketplace> = {}): PluginMarketplace {
@@ -48,41 +50,15 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(api.listClaudePlugins).mockResolvedValue([]);
   vi.mocked(api.listClaudePluginMarketplaces).mockResolvedValue([]);
-  vi.mocked(api.installClaudePlugin).mockResolvedValue({
-    id: "eli5@claude-community",
-    changed: true,
-    message: "已安装",
-  });
-  vi.mocked(api.uninstallClaudePlugin).mockResolvedValue({
-    id: "claude-mem@thedotmack",
-    changed: true,
-    message: "已卸载",
-  });
-  vi.mocked(api.setClaudePluginEnabled).mockResolvedValue({
-    id: "claude-mem@thedotmack",
-    changed: true,
-    message: "已停用",
-  });
-  vi.mocked(api.updateClaudePlugin).mockResolvedValue({
-    id: "claude-mem@thedotmack",
-    changed: true,
-    message: "已更新",
-  });
-  vi.mocked(api.addClaudePluginMarketplace).mockResolvedValue({
-    id: "anthropics/claude-plugins-official",
-    changed: true,
-    message: "已添加",
-  });
-  vi.mocked(api.removeClaudePluginMarketplace).mockResolvedValue({
-    id: "thedotmack",
-    changed: true,
-    message: "已移除",
-  });
-  vi.mocked(api.refreshClaudePluginMarketplaces).mockResolvedValue({
-    id: "marketplaces",
-    changed: true,
-    message: "已刷新 1 个市场",
-  });
+  vi.mocked(api.installClaudePlugin).mockResolvedValue(ok("已安装"));
+  vi.mocked(api.uninstallClaudePlugin).mockResolvedValue(ok("已卸载"));
+  vi.mocked(api.setClaudePluginEnabled).mockResolvedValue(ok("已停用"));
+  vi.mocked(api.updateClaudePlugin).mockResolvedValue(ok("已更新"));
+  vi.mocked(api.addClaudePluginMarketplace).mockResolvedValue(ok("已添加"));
+  vi.mocked(api.removeClaudePluginMarketplace).mockResolvedValue(ok("已移除"));
+  vi.mocked(api.refreshClaudePluginMarketplaces).mockResolvedValue(
+    ok("已刷新 1 个市场"),
+  );
 });
 
 afterEach(cleanup);
@@ -126,6 +102,16 @@ test("cli_errors_are_shown_instead_of_an_empty_list", async () => {
   expect(await screen.findByText(/没找到 claude 命令/)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "重新读取" })).toBeInTheDocument();
   expect(screen.queryByText("已安装（0）")).not.toBeInTheDocument();
+});
+
+test("partial_read_failure_keeps_the_successful_list", async () => {
+  vi.mocked(api.listClaudePlugins).mockResolvedValue([plugin()]);
+  vi.mocked(api.listClaudePluginMarketplaces).mockRejectedValue("市场读取失败");
+
+  render(<PluginsPanel />);
+
+  expect(await screen.findByText("claude-mem")).toBeInTheDocument();
+  expect(await screen.findByText(/市场读取失败/)).toBeInTheDocument();
 });
 
 test("empty_state_explains_how_to_install_plugins", async () => {

@@ -6,13 +6,13 @@ use crate::error::AppError;
 use crate::services::plugins::{self, PluginActionOutcome, PluginEntry, PluginMarketplace};
 
 #[tauri::command]
-pub fn list_claude_plugins() -> Result<Vec<PluginEntry>, AppError> {
-    plugins::list_plugins()
+pub async fn list_claude_plugins() -> Result<Vec<PluginEntry>, AppError> {
+    blocking(plugins::list_plugins).await
 }
 
 #[tauri::command]
-pub fn list_claude_plugin_marketplaces() -> Result<Vec<PluginMarketplace>, AppError> {
-    plugins::list_marketplaces()
+pub async fn list_claude_plugin_marketplaces() -> Result<Vec<PluginMarketplace>, AppError> {
+    blocking(plugins::list_marketplaces).await
 }
 
 #[tauri::command]

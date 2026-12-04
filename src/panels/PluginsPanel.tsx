@@ -12,11 +12,8 @@ import { usePlugins } from "../hooks/usePlugins";
 import { api } from "../lib/api";
 import type { PluginActionOutcome } from "../types";
 
-type ConfirmAction =
-  | { kind: "install"; id: string }
-  | { kind: "uninstall"; id: string }
-  | { kind: "add-market"; id: string }
-  | { kind: "remove-market"; id: string };
+type ConfirmKind = "install" | "uninstall" | "add-market" | "remove-market";
+type ConfirmAction = { kind: ConfirmKind; id: string };
 
 function confirmCopy({ kind, id }: ConfirmAction) {
   switch (kind) {
@@ -94,18 +91,30 @@ export function PluginsPanel() {
     }
   };
 
+  // 手动刷新要把上一次操作的错误/成功提示一起清掉，否则重读成功后旧提示还挂着。
+  const reloadAll = () => {
+    setActionError(null);
+    setActionMessage(null);
+    void reload();
+  };
+
   const confirmAction = async () => {
     if (!confirm) return;
     const { kind, id } = confirm;
     setConfirm(null);
-    if (kind === "install") {
-      await run(id, () => api.installClaudePlugin(id));
-    } else if (kind === "uninstall") {
-      await run(id, () => api.uninstallClaudePlugin(id));
-    } else if (kind === "add-market") {
-      await run(`market:${id}`, () => api.addClaudePluginMarketplace(id));
-    } else {
-      await run(`market:${id}`, () => api.removeClaudePluginMarketplace(id));
+    switch (kind) {
+      case "install":
+        await run(id, () => api.installClaudePlugin(id));
+        break;
+      case "uninstall":
+        await run(id, () => api.uninstallClaudePlugin(id));
+        break;
+      case "add-market":
+        await run(`market:${id}`, () => api.addClaudePluginMarketplace(id));
+        break;
+      case "remove-market":
+        await run(`market:${id}`, () => api.removeClaudePluginMarketplace(id));
+        break;
     }
   };
 
@@ -119,7 +128,7 @@ export function PluginsPanel() {
         title="插件"
         description="Claude Code 插件与市场（user 范围）。插件由 Claude Code 管理，这里只读写 user 范围。"
         actions={
-          <Button onClick={() => void reload()} disabled={loading || busy}>
+          <Button onClick={reloadAll} disabled={loading || busy}>
             <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
             刷新
           </Button>
@@ -132,7 +141,7 @@ export function PluginsPanel() {
             {error && <p>读取插件失败：{error}</p>}
             {actionError && <p>操作失败：{actionError}</p>}
             <div className="mt-2">
-              <Button size="sm" onClick={() => void reload()} disabled={busy}>
+              <Button size="sm" onClick={reloadAll} disabled={busy}>
                 重新读取
               </Button>
             </div>
@@ -185,9 +194,11 @@ export function PluginsPanel() {
                 />
               ) : (
                 <ul className="overflow-hidden rounded-panel border border-border bg-surface">
-                  {plugins.map((plugin) => (
+                  {plugins.map((plugin, index) => (
                     <li
-                      key={plugin.id}
+                      // 同一个插件可能同时装在多个 scope（installed_plugins.json 按 id 存数组），
+                      // 只用 id 会撞 key；scope + projectPath 才能区分。
+                      key={`${plugin.scope ?? "unknown"}:${plugin.projectPath ?? ""}:${plugin.id}`}
                       className="border-t border-border px-4 py-3 first:border-t-0"
                     >
                       <div className="flex flex-wrap items-center gap-2">
@@ -214,7 +225,7 @@ export function PluginsPanel() {
                       {plugin.manageable && (
                         <div className="mt-2 flex flex-wrap items-center gap-3">
                           <Checkbox
-                            id={`plugin-enabled-${plugin.id}`}
+                            id={`plugin-enabled-${index}`}
                             checked={plugin.enabled}
                             disabled={busy}
                             label="启用"
@@ -294,9 +305,10 @@ export function PluginsPanel() {
                 />
               ) : (
                 <ul className="overflow-hidden rounded-panel border border-border bg-surface">
-                  {marketplaces.map((marketplace) => (
+                  {marketplaces.map((marketplace, index) => (
                     <li
-                      key={marketplace.name}
+                      // 同名市场可能跨 scope 各有一条，用序号保证唯一。
+                      key={`${marketplace.name}:${index}`}
                       className="border-t border-border px-4 py-3 first:border-t-0"
                     >
                       <div className="flex flex-wrap items-center gap-2">

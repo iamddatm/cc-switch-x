@@ -118,6 +118,7 @@ test("选中项目即切到项目范围，其他资产不可点", async () => {
   const mcp = screen.getByRole("button", { name: "MCP" });
   expect(mcp).toBeDisabled();
   expect(mcp).toHaveAttribute("title", "仅支持全局配置");
+  expect(screen.getByRole("button", { name: "插件" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Skills" })).toBeEnabled();
   expect(localStorage.getItem("ccswitchx.scope")).toBe("project");
   await waitFor(() => expect(api.touchProject).toHaveBeenCalledWith(project.id));

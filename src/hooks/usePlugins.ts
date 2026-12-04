@@ -20,18 +20,20 @@ export function usePlugins(): PluginsState {
   const reload = useCallback(async () => {
     setLoading(true);
     setError(null);
-    try {
-      const [nextPlugins, nextMarketplaces] = await Promise.all([
-        api.listClaudePlugins(),
-        api.listClaudePluginMarketplaces(),
-      ]);
-      setPlugins(nextPlugins);
-      setMarketplaces(nextMarketplaces);
-    } catch (cause) {
-      setError(String(cause));
-    } finally {
-      setLoading(false);
+    // 两个列表各自独立：一个失败时保留另一个已读到的数据，不能整块丢弃。
+    const [pluginsResult, marketplacesResult] = await Promise.allSettled([
+      api.listClaudePlugins(),
+      api.listClaudePluginMarketplaces(),
+    ]);
+    if (pluginsResult.status === "fulfilled") setPlugins(pluginsResult.value);
+    if (marketplacesResult.status === "fulfilled") {
+      setMarketplaces(marketplacesResult.value);
     }
+    const failures = [pluginsResult, marketplacesResult]
+      .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+      .map((result) => String(result.reason));
+    if (failures.length > 0) setError(failures.join("；"));
+    setLoading(false);
   }, []);
 
   useEffect(() => {

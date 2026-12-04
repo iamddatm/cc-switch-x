@@ -20,13 +20,11 @@ export type Theme = "light" | "dark" | "system";
 export interface PluginEntry {
   id: string;
   name: string;
-  marketplace: string;
   version: string | null;
   enabled: boolean;
   scope: string | null;
   projectPath: string | null;
   installPath: string | null;
-  updatedAt: string | null;
   /** 只有 user 范围的插件由本应用管理；project/local 跟随项目，只读展示。 */
   manageable: boolean;
 }
@@ -39,7 +37,6 @@ export interface PluginMarketplace {
 }
 
 export interface PluginActionOutcome {
-  id: string;
   /** 操作确实改了东西；更新时已经是最新版为 false。 */
   changed: boolean;
   message: string | null;
