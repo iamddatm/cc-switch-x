@@ -556,6 +556,7 @@ mod tests {
             message_count: 0,
             parse_error: None,
             preview: None,
+            archived: false,
         };
         assert_eq!(
             resume_agy(&summary).as_deref(),

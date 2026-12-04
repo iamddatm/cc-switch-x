@@ -48,6 +48,7 @@ function sessionRow(overrides: Partial<SessionSummary> = {}): SessionSummary {
     messageCount: 1,
     parseError: null,
     preview: null,
+    archived: false,
     ...overrides,
   };
 }

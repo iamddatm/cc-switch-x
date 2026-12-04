@@ -408,6 +408,7 @@ mod tests {
             message_count: 0,
             parse_error: None,
             preview: None,
+            archived: false,
         };
         #[cfg(windows)]
         assert_eq!(

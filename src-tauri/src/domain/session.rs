@@ -128,6 +128,9 @@ pub struct SessionSummary {
     /// 最后一条文本消息的摘要，列表行用于「最后：…」。
     #[serde(default)]
     pub preview: Option<String>,
+    /// 源文件位于 `archived_sessions` 目录（Codex / Grok 的归档区）。
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

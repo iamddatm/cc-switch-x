@@ -158,6 +158,7 @@ mod tests {
             message_count: 4,
             parse_error: None,
             preview: None,
+            archived: false,
         }
     }
 

@@ -695,12 +695,14 @@ fn delete_session_rows(
 }
 
 fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    let source_path: String = row.get(4)?;
     Ok(SessionSummary {
         agent_id: row.get(0)?,
         session_id: row.get(1)?,
         title: row.get(2)?,
         project_path: row.get(3)?,
-        source_path: row.get(4)?,
+        archived: is_archived_source(&source_path),
+        source_path,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
         message_count: u32::try_from(row.get::<_, i64>(7)?).unwrap_or(u32::MAX),
@@ -709,6 +711,12 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
             .get::<_, Option<String>>(9)?
             .map(|text| make_preview(&text)),
     })
+}
+
+/// 归档目录按路径段判定，避免项目目录名里恰好含 `archived_sessions` 时误判。
+fn is_archived_source(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .any(|segment| segment.eq_ignore_ascii_case("archived_sessions"))
 }
 
 /// 摘要只用于列表行：压掉换行、限制长度，不把大段正文塞进 IPC。
@@ -818,6 +826,17 @@ mod tests {
             capped.len()
         );
         assert!(capped.contains("已截断"), "{capped}");
+    }
+
+    #[test]
+    fn archived_sources_are_detected_by_path_segment() {
+        assert!(is_archived_source(
+            "C:\\Users\\me\\.codex\\archived_sessions\\2026\\s.jsonl"
+        ));
+        assert!(is_archived_source("/home/me/.grok/archived_sessions/s.jsonl"));
+        // 项目目录名恰好含这个词时不能误判。
+        assert!(!is_archived_source("D:/work/archived_sessions_backup/s.jsonl"));
+        assert!(!is_archived_source("D:/work/sessions/s.jsonl"));
     }
 
     #[test]

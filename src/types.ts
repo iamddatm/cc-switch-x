@@ -1105,6 +1105,8 @@ export interface SessionSummary {
   parseError: string | null;
   /** 最后一条文本消息摘要。 */
   preview?: string | null;
+  /** 源文件位于 `archived_sessions` 目录（Codex / Grok 的归档区）。 */
+  archived: boolean;
 }
 
 export interface SessionMessage {

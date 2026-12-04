@@ -24,6 +24,7 @@ function session(overrides: Partial<SessionSummary>): SessionSummary {
     updatedAt: new Date("2026-10-22T10:00:00").getTime(),
     messageCount: 1,
     parseError: null,
+    archived: false,
     ...overrides,
   };
 }

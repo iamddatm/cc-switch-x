@@ -60,6 +60,7 @@ export function SessionsPanel({ project = null }: { project?: ProjectView | null
   const [query, setQuery] = useState("");
   const [selectedAgent, setSelectedAgent] = useState("all");
   const [selectedProject, setSelectedProject] = useState("all");
+  const [archivedFilter, setArchivedFilter] = useState<"all" | "archived" | "active">("all");
   const [groupMode, setGroupMode] = useState<GroupMode>("project");
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [openSession, setOpenSession] = useState<SessionSummary | null>(null);
@@ -95,13 +96,16 @@ export function SessionsPanel({ project = null }: { project?: ProjectView | null
     Boolean(project) ||
     selectedProject === "all" ||
     projectOf(session) === selectedProject;
-  // 项目范围或已筛选到单个项目时，每个应用的数量必须按可见集合算，
+  const matchesArchive = (session: SessionSummary) =>
+    archivedFilter === "all" || session.archived === (archivedFilter === "archived");
+  // 项目范围、单项目或归档筛选生效时，每个应用的数量必须按可见集合算，
   // 否则下拉写「Claude (300)」而列表只有 3 条。
-  const countsAreScoped = Boolean(project) || selectedProject !== "all";
+  const countsAreScoped =
+    Boolean(project) || selectedProject !== "all" || archivedFilter !== "all";
   const scopedSessions = projectSessions.filter(matchesProject);
   const countByAgent = new Map<string, number>();
   if (countsAreScoped) {
-    for (const session of scopedSessions) {
+    for (const session of scopedSessions.filter(matchesArchive)) {
       countByAgent.set(session.agentId, (countByAgent.get(session.agentId) ?? 0) + 1);
     }
   }
@@ -135,11 +139,14 @@ export function SessionsPanel({ project = null }: { project?: ProjectView | null
   const matchesAgent = (agentId: string) =>
     (selectedAgent === "all" || agentId === selectedAgent) && enabledIds.has(agentId);
 
-  const visibleSessions = scopedSessions.filter((session) => matchesAgent(session.agentId));
+  const visibleSessions = scopedSessions.filter(
+    (session) => matchesAgent(session.agentId) && matchesArchive(session),
+  );
   const visibleHits =
     hits?.filter(
       (hit) =>
         matchesAgent(hit.session.agentId) &&
+        matchesArchive(hit.session) &&
         inProject(hit.session) &&
         matchesProject(hit.session),
     ) ?? null;
@@ -150,7 +157,10 @@ export function SessionsPanel({ project = null }: { project?: ProjectView | null
   // 过滤会静默剔除没有 cwd 的会话，必须把数量说出来，否则用户以为会话丢了。
   const hiddenUnattributed = project
     ? sessions.filter(
-        (session) => matchesAgent(session.agentId) && !session.projectPath?.trim(),
+        (session) =>
+          matchesAgent(session.agentId) &&
+          matchesArchive(session) &&
+          !session.projectPath?.trim(),
       ).length
     : 0;
   const truncated = sessions.length >= ALL_SESSIONS_LIMIT;
@@ -297,6 +307,20 @@ export function SessionsPanel({ project = null }: { project?: ProjectView | null
                 {option.label} ({option.count})
               </option>
             ))}
+          </Select>
+        )}
+
+        {sessions.some((session) => session.archived) && (
+          <Select
+            aria-label="按归档状态筛选"
+            value={archivedFilter}
+            onChange={(event) =>
+              setArchivedFilter(event.target.value as "all" | "archived" | "active")
+            }
+          >
+            <option value="all">全部状态</option>
+            <option value="archived">已归档</option>
+            <option value="active">未归档</option>
           </Select>
         )}
 
@@ -447,6 +471,12 @@ export function SessionsPanel({ project = null }: { project?: ProjectView | null
                     : "换个关键词试试。"
               }
             />
+          ) : archivedFilter !== "all" ? (
+            <EmptyState
+              icon={History}
+              title={archivedFilter === "archived" ? "没有已归档的会话" : "没有未归档的会话"}
+              description="换一个归档状态或应用试试。"
+            />
           ) : project ? (
             <EmptyState
               icon={History}
@@ -564,6 +594,7 @@ function SessionRow({
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-2">
             <span className="truncate text-body font-medium text-fg-1">{session.title}</span>
+            {session.archived && <Badge tone="neutral">已归档</Badge>}
             {provider && !provider.verified && <Badge tone="warning">解析器未实测</Badge>}
             {session.parseError && (
               <span title={session.parseError}>

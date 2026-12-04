@@ -51,6 +51,7 @@ function session(overrides: Partial<SessionSummary> = {}): SessionSummary {
     messageCount: 2,
     parseError: null,
     preview: null,
+    archived: false,
     ...overrides,
   };
 }
@@ -447,4 +448,39 @@ test("project_scope_search_hits_are_filtered_to_the_project", async () => {
 
   expect(await screen.findByText("项目内片段")).toBeInTheDocument();
   expect(screen.queryByText("项目外片段")).not.toBeInTheDocument();
+});
+
+test("archive_filter_narrows_the_list_and_agent_counts", async () => {
+  vi.mocked(api.listSessions).mockResolvedValue([
+    session({ sessionId: "active", title: "活跃会话", archived: false }),
+    session({ sessionId: "archived", title: "归档会话", archived: true }),
+  ]);
+  vi.mocked(api.sessionProviders).mockResolvedValue([provider({ sessionCount: 2 })]);
+
+  render(<SessionsPanel />);
+
+  fireEvent.click(await screen.findByRole("button", { name: /repo/ }));
+  await screen.findByText("活跃会话");
+
+  const select = screen.getByLabelText("按归档状态筛选");
+  fireEvent.change(select, { target: { value: "archived" } });
+
+  expect(screen.getByText("归档会话")).toBeInTheDocument();
+  expect(screen.queryByText("活跃会话")).not.toBeInTheDocument();
+  expect(screen.getByText("1 个会话")).toBeInTheDocument();
+  expect(screen.getByLabelText("按应用筛选")).toHaveTextContent("全部应用 (1)");
+
+  fireEvent.change(select, { target: { value: "active" } });
+  expect(screen.getByText("活跃会话")).toBeInTheDocument();
+  expect(screen.queryByText("归档会话")).not.toBeInTheDocument();
+});
+
+test("archive_filter_is_hidden_without_archived_sessions", async () => {
+  vi.mocked(api.listSessions).mockResolvedValue([session()]);
+  vi.mocked(api.sessionProviders).mockResolvedValue([provider()]);
+
+  render(<SessionsPanel />);
+
+  await screen.findByLabelText("按应用筛选");
+  expect(screen.queryByLabelText("按归档状态筛选")).not.toBeInTheDocument();
 });
