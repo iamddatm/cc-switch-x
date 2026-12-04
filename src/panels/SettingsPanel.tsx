@@ -117,6 +117,10 @@ export function SettingsPanel({
       )}
       <div className="min-h-0 flex-1 overflow-auto px-6 py-5">
         <div className="max-w-2xl space-y-8">
+          {/* 放在最前：自动检查或手动检查发现更新后，提示必须落在首屏，
+              不能等用户滚到页面底部才看得到。 */}
+          <AboutSection update={update} />
+
           <section className="space-y-2">
             <label className="block text-strong text-fg-1" htmlFor="theme">
               主题
@@ -212,8 +216,6 @@ export function SettingsPanel({
             </p>
             <Button onClick={() => setImporting(true)}>从 cc-switch 导入</Button>
           </section>
-
-          <AboutSection update={update} />
         </div>
       </div>
       {importing && <ImportDialog onClose={() => setImporting(false)} />}
