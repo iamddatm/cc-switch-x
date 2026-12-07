@@ -230,6 +230,7 @@ function mockBase(git: GitStatus = healthyGit) {
     enabledAgents: null,
     agentOrder: null,
     closeToTray: true,
+    autoUpdate: true,
     proxy: { url: null, username: null },
     skillRepos: null,
     backup: settings,

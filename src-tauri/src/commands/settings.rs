@@ -89,6 +89,21 @@ pub fn set_close_to_tray(
     Ok(updated)
 }
 
+/// 自动更新开关：开启后启动与定时检查发现新版本会直接下载、安装并重启。
+#[tauri::command]
+pub fn set_auto_update(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AppSettings, AppError> {
+    let updated = settings_service::set_auto_update(enabled)?;
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| AppError::InvalidInput("settings 锁失败".into()))?;
+    *settings = updated.clone();
+    Ok(updated)
+}
+
 #[tauri::command]
 pub async fn get_autostart() -> Result<bool, AppError> {
     tauri::async_runtime::spawn_blocking(crate::auto_launch::is_enabled)

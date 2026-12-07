@@ -120,6 +120,8 @@ export const api = {
   setStoreRoot: (storeRoot: string) => invoke<boolean>("set_store_root", { storeRoot }),
   setCloseToTray: (enabled: boolean) =>
     invoke<AppSettings>("set_close_to_tray", { enabled }),
+  setAutoUpdate: (enabled: boolean) =>
+    invoke<AppSettings>("set_auto_update", { enabled }),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
   setEnabledAgents: (agentIds: string[]) =>

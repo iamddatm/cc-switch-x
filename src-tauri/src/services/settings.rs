@@ -639,6 +639,21 @@ pub fn set_close_to_tray_at(
     Ok(current)
 }
 
+/// 自动更新开关：只改本机偏好，关掉后仍在启动时检查并提示，只是不再自动安装。
+pub fn set_auto_update(enabled: bool) -> Result<AppSettings, AppError> {
+    set_auto_update_at(&settings::settings_path()?, enabled)
+}
+
+pub fn set_auto_update_at(
+    config_path: &Path,
+    enabled: bool,
+) -> Result<AppSettings, AppError> {
+    let mut current = settings::load_from(config_path)?;
+    current.auto_update = enabled;
+    settings::save_to(config_path, &current)?;
+    Ok(current)
+}
+
 /// 校验并规范化仓库列表：分支空串按 main，owner/name 必须是合法 GitHub 坐标。
 pub fn validate_skill_repos(repos: Vec<SkillRepo>) -> Result<Vec<SkillRepo>, AppError> {
     if repos.len() > MAX_SKILL_REPOS {
@@ -1266,6 +1281,18 @@ mod tests {
         let updated = set_close_to_tray_at(&config, false).unwrap();
         assert!(!updated.close_to_tray);
         assert!(!settings::load_from(&config).unwrap().close_to_tray);
+    }
+
+    #[test]
+    fn auto_update_is_persisted() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let updated = set_auto_update_at(&config, false).unwrap();
+        assert!(!updated.auto_update);
+        assert!(!settings::load_from(&config).unwrap().auto_update);
+
+        let restored = set_auto_update_at(&config, true).unwrap();
+        assert!(restored.auto_update);
     }
 
     #[test]

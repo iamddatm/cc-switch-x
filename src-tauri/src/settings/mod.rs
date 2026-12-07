@@ -22,6 +22,9 @@ pub struct AppSettings {
     /// 关闭主窗口时隐藏到托盘，而不是退出应用。
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// 发现新版本后自动下载、安装并重启；无人值守的机器默认开启，可在设置里取消勾选。
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     /// 全局出站代理；密码不进设置文件，单独放在 secrets.local.json。
     #[serde(default)]
     pub proxy: ProxySettings,
@@ -463,6 +466,7 @@ impl Default for AppSettings {
             enabled_agents: None,
             agent_order: None,
             close_to_tray: true,
+            auto_update: true,
             proxy: ProxySettings::default(),
             skill_repos: None,
             skill_repos_ignored: None,
@@ -558,6 +562,7 @@ mod tests {
         let settings = load_from(&dir.path().join("settings.json")).unwrap();
         assert_eq!(settings.theme, Theme::System);
         assert!(settings.store_root.ends_with(".ccswitchx"));
+        assert!(settings.auto_update, "无人值守的机器默认自动更新");
     }
 
     #[test]
@@ -570,6 +575,7 @@ mod tests {
             enabled_agents: Some(vec!["claude".into()]),
             agent_order: Some(vec!["pi".into(), "claude".into()]),
             close_to_tray: false,
+            auto_update: false,
             proxy: ProxySettings {
                 url: Some("http://127.0.0.1:7890".into()),
                 username: Some("me".into()),

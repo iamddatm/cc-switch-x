@@ -60,4 +60,4 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=<密码> \
 pnpm tauri build --ci --bundles nsis
 ```
 
-更新检查由前端启动后延迟 1 秒触发，也可在「Settings → 关于」手动检查。更新说明来自 `latest.json`，只做纯文本展示。
+更新检查由前端启动后延迟 1 秒触发，也可在「Settings → 关于」手动检查。自动更新默认开启：启动时检查、之后每天本地 0 点复查，发现新版本后自动下载、安装并重启，适合无人值守的机器；可在「Settings → 关于」关闭，关闭后只提示、需要手动确认安装。更新说明来自 `latest.json`，只做纯文本展示。

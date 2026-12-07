@@ -12,6 +12,7 @@ vi.mock("../lib/api", () => ({
       enabledAgents: null,
       agentOrder: null,
       closeToTray: true,
+      autoUpdate: true,
       proxy: { url: null, username: null },
       skillRepos: null,
       backup: { intervalHours: 24, retainCount: 10, git: { enabled: false, autoCommit: true, autoPull: true, remote: null, branch: "main" } },

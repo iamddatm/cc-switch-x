@@ -5,6 +5,7 @@ export function makeUpdateController(
 ): UpdateController {
   return {
     currentVersion: "0.1.0",
+    autoUpdate: false,
     available: null,
     checking: false,
     installing: false,
@@ -13,10 +14,11 @@ export function makeUpdateController(
     error: null,
     dismissed: false,
     hasUpdate: false,
-    check: async () => {},
+    check: async () => null,
     install: async () => {},
     dismiss: () => {},
     resetDismiss: () => {},
+    setAutoUpdate: async () => {},
     ...overrides,
   };
 }

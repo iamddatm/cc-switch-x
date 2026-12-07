@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 import { Button } from "../ui/Button";
+import { Checkbox } from "../ui/Checkbox";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Notice } from "../ui/Notice";
 import type { UpdateController } from "../../hooks/useUpdate";
@@ -53,8 +54,21 @@ export function AboutSection({ update }: { update: UpdateController }) {
           onClick={handlePrimary}
         >
           {!checking && !installing && <ButtonIcon size={14} aria-hidden />}
-          {checking ? "正在检查" : buttonLabel}
+          {checking && !installing ? "正在检查" : buttonLabel}
         </Button>
+      </div>
+
+      <div className="space-y-2 rounded-control border border-border bg-surface px-4 py-3">
+        <Checkbox
+          id="auto-update"
+          label="自动更新"
+          checked={update.autoUpdate}
+          disabled={installing}
+          onChange={(event) => void update.setAutoUpdate(event.target.checked)}
+        />
+        <p className="text-caption text-fg-3">
+          开启后启动时自动检查，之后每天 0 点再查一次；发现新版本后自动下载、安装并重启，适合无人值守的机器。关闭后只提示，需要手动确认安装。
+        </p>
       </div>
 
       {available && (

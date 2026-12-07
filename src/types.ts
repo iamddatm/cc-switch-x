@@ -113,6 +113,8 @@ export interface AppSettings {
   agentOrder: string[] | null;
   /** 关闭窗口时隐藏到托盘。 */
   closeToTray: boolean;
+  /** 发现新版本后自动下载、安装并重启；无人值守的机器默认开启。 */
+  autoUpdate: boolean;
   proxy: { url: string | null; username: string | null };
   /** null = 使用内置默认仓库。 */
   skillRepos: SkillRepo[] | null;

@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   listen: vi.fn(),
   check: vi.fn(),
   install: vi.fn(),
+  getSettings: vi.fn(),
+  setAutoUpdate: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: mocks.isTauri }));
@@ -17,6 +19,8 @@ vi.mock("../lib/api", () => ({
   api: {
     checkAppUpdate: mocks.check,
     installAppUpdate: mocks.install,
+    getSettings: mocks.getSettings,
+    setAutoUpdate: mocks.setAutoUpdate,
   },
 }));
 
@@ -35,6 +39,8 @@ beforeEach(() => {
   mocks.check.mockResolvedValue(null);
   mocks.install.mockResolvedValue(false);
   mocks.listen.mockResolvedValue(() => {});
+  mocks.getSettings.mockResolvedValue({ autoUpdate: false });
+  mocks.setAutoUpdate.mockResolvedValue({ autoUpdate: true });
   vi.useFakeTimers();
 });
 
@@ -149,4 +155,84 @@ test("surfaces manual check errors", async () => {
   });
 
   expect(result.current.error).toContain("网络不可用");
+});
+
+test("auto-installs a new version when auto update is on", async () => {
+  mocks.getSettings.mockResolvedValue({ autoUpdate: true });
+  mocks.check.mockResolvedValue(updateInfo);
+  renderHook(() => useUpdate());
+  await act(async () => {});
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+
+  expect(mocks.check).toHaveBeenCalledTimes(1);
+  expect(mocks.install).toHaveBeenCalledTimes(1);
+});
+
+test("does not auto-install when auto update is off", async () => {
+  mocks.check.mockResolvedValue(updateInfo);
+  renderHook(() => useUpdate());
+  await act(async () => {});
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+
+  expect(mocks.check).toHaveBeenCalledTimes(1);
+  expect(mocks.install).not.toHaveBeenCalled();
+});
+
+test("does not auto-install a dismissed version", async () => {
+  localStorage.setItem(
+    "cc-switch-x:update:dismissedVersion",
+    updateInfo.version,
+  );
+  mocks.getSettings.mockResolvedValue({ autoUpdate: true });
+  mocks.check.mockResolvedValue(updateInfo);
+  renderHook(() => useUpdate());
+  await act(async () => {});
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+
+  expect(mocks.check).toHaveBeenCalledTimes(1);
+  expect(mocks.install).not.toHaveBeenCalled();
+});
+
+test("rechecks at local midnight while auto update is on", async () => {
+  vi.setSystemTime(new Date(2026, 11, 7, 10, 0, 0));
+  mocks.getSettings.mockResolvedValue({ autoUpdate: true });
+  renderHook(() => useUpdate());
+  await act(async () => {});
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(mocks.check).toHaveBeenCalledTimes(1);
+
+  // 10:00 启动，下一次定时检查在 14 小时后的本地 0 点。
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(14 * 60 * 60 * 1000 - 1000);
+  });
+  expect(mocks.check).toHaveBeenCalledTimes(2);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+  });
+  expect(mocks.check).toHaveBeenCalledTimes(3);
+});
+
+test("persists the auto update toggle", async () => {
+  const { result } = renderHook(() => useUpdate());
+  await act(async () => {});
+
+  await act(async () => {
+    await result.current.setAutoUpdate(true);
+  });
+
+  expect(mocks.setAutoUpdate).toHaveBeenCalledWith(true);
+  expect(result.current.autoUpdate).toBe(true);
 });

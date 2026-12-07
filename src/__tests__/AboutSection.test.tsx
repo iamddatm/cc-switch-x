@@ -103,6 +103,21 @@ test("can dismiss and restore the update prompt", () => {
   expect(resetDismiss).toHaveBeenCalledTimes(1);
 });
 
+test("can toggle automatic updates", () => {
+  const setAutoUpdate = vi.fn().mockResolvedValue(undefined);
+  render(
+    <AboutSection
+      update={makeUpdateController({ autoUpdate: true, setAutoUpdate })}
+    />,
+  );
+
+  const checkbox = screen.getByRole("checkbox", { name: "自动更新" });
+  expect(checkbox).toBeChecked();
+
+  fireEvent.click(checkbox);
+  expect(setAutoUpdate).toHaveBeenCalledWith(false);
+});
+
 test("renders update errors", () => {
   render(
     <AboutSection
