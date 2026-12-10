@@ -2,6 +2,8 @@
 //!
 //! 刻意不收录 `local/`、`state/`、`secrets.local.json`、`index.db`、`logs/`、
 //! `backups/` 与 `.git/`：这些都带本机路径或密钥，换机恢复只会制造错配。
+//! Skill 目录另按自带的 `.gitignore` 过滤依赖与构建产物：它们可由目标机按 README
+//! 重装/重新生成，且可能带平台相关二进制，跨机同步反而不可用。
 //!
 //! 恢复是 allowlist overlay：只写 `assets/`、`agents/` 与 `.gitignore`，
 //! 其余目录原样保留；失败时按恢复前安全快照回滚。
@@ -14,6 +16,7 @@ use crate::net::archive::{extract_archive, ArchiveLimits};
 use crate::services::git_sync;
 use crate::store::atomic::write_atomic;
 use crate::store::Store;
+use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -450,11 +453,13 @@ fn collect_files(store: &Store) -> Result<Vec<(PathBuf, String)>, AppError> {
 fn collect_files_from_root(root: &Path) -> Result<Vec<(PathBuf, String)>, AppError> {
     let mut files = Vec::new();
     for asset_type in AssetType::ALL {
-        walk_files(
-            &root.join("assets").join(asset_type.dir_name()),
-            root,
-            &mut files,
-        )?;
+        let dir = root.join("assets").join(asset_type.dir_name());
+        if asset_type == AssetType::Skill {
+            // Skill 目录按「一次全新安装」的口径收集，见 walk_skill_files。
+            walk_skill_files(&dir, root, &mut files)?;
+        } else {
+            walk_files(&dir, root, &mut files)?;
+        }
     }
     let agents_dir = root.join("agents");
     let mut agent_files = Vec::new();
@@ -594,6 +599,93 @@ fn write_directory_zip(dir: &Path, target: &Path) -> Result<(), AppError> {
 /// 把已解压/合并后的目录重新打成快照包，交给现有恢复流水线做安全快照与回滚。
 pub(crate) fn write_tree_snapshot(root: &Path, target: &Path) -> Result<(), AppError> {
     write_archive_from_root(root, target, SnapshotKind::Manual).map(|_| ())
+}
+
+/// Skill 目录按「一次全新安装」的口径收集：遵循技能自带的 `.gitignore`（含子目录），
+/// 并跳过与分发无关的通用垃圾。依赖与产物由目标机按 README 重装/重新生成，
+/// 因此必须保留 `package.json`、lock 与重建脚本。
+fn walk_skill_files(
+    skills_dir: &Path,
+    base: &Path,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), AppError> {
+    let Ok(entries) = fs::read_dir(skills_dir) else {
+        return Ok(());
+    };
+    let mut skill_dirs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            skill_dirs.push(entry.path());
+        }
+    }
+    skill_dirs.sort();
+
+    for skill_dir in skill_dirs {
+        let mut builder = WalkBuilder::new(&skill_dir);
+        builder
+            // 隐藏文件属于真源（如 .meta.json），不能按隐藏文件规则跳过。
+            .hidden(false)
+            // 只看技能目录自身的 ignore 文件，不借用 store 根的规则。
+            .parents(false)
+            // 只认技能作者维护的 .gitignore，不引入通用 .ignore 约定。
+            .ignore(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(false)
+            // 技能目录通常没有 .git，仍要按 .gitignore 过滤。
+            .require_git(false)
+            .follow_links(false)
+            .filter_entry(|entry| !skip_skill_entry(entry.path()));
+        let mut collected = Vec::new();
+        for entry in builder.build().flatten() {
+            let Some(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            // 与普通资产一致：不跟随符号链接，避免把 store 外部内容打进快照。
+            if fs::symlink_metadata(entry.path())
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                continue;
+            }
+            let absolute = entry.path();
+            let relative = absolute
+                .strip_prefix(base)
+                .map_err(|_| AppError::Backup("快照条目不在 store 根目录下".into()))?;
+            let relative = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            collected.push((absolute.to_path_buf(), relative));
+        }
+        collected.sort_by(|left, right| left.1.cmp(&right.1));
+        out.extend(collected);
+    }
+    Ok(())
+}
+
+/// 技能目录里任何技能都不该分发的通用垃圾。
+/// `node_modules` 只在旁边有 `package.json` 时跳过：能重装才算生成物，
+/// 否则可能是技能有意随包提交的依赖。
+fn skip_skill_entry(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    if name == ".git" || name == "__pycache__" {
+        return true;
+    }
+    if name == "node_modules" {
+        return path
+            .parent()
+            .is_some_and(|parent| parent.join("package.json").is_file());
+    }
+    matches!(name, ".DS_Store" | "Thumbs.db") || name.ends_with(".pyc")
 }
 
 fn walk_files(
@@ -2089,6 +2181,82 @@ mod tests {
                 .content_sha256,
             "未改动的命令内容哈希不该变化"
         );
+    }
+
+    #[test]
+    fn skill_inventory_follows_gitignore_and_keeps_reinstall_inputs() {
+        let (_dir, store, _index) = fixture();
+        let skill = store.root().join("assets/skills/demo");
+        std::fs::create_dir_all(skill.join("workbench/node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(skill.join("workbench/dist")).unwrap();
+        std::fs::create_dir_all(skill.join("workbench/src")).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# demo\n").unwrap();
+        std::fs::write(skill.join(".meta.json"), "{}\n").unwrap();
+        std::fs::write(skill.join("workbench/package.json"), "{}\n").unwrap();
+        std::fs::write(skill.join("workbench/package-lock.json"), "{}\n").unwrap();
+        std::fs::write(skill.join("workbench/src/main.ts"), "a").unwrap();
+        std::fs::write(skill.join("workbench/node_modules/pkg/index.js"), "dep").unwrap();
+        std::fs::write(skill.join("workbench/dist/bundle.js"), "built").unwrap();
+        std::fs::write(skill.join("workbench/a.log"), "noise").unwrap();
+        std::fs::write(skill.join("workbench/keep.log"), "keep").unwrap();
+        std::fs::write(
+            skill.join("workbench/.gitignore"),
+            "node_modules/\ndist/\n*.log\n!keep.log\n",
+        )
+        .unwrap();
+
+        let inventory = managed_inventory(&store).unwrap();
+        let paths: Vec<&str> = inventory
+            .manifest_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(paths.contains(&"assets/skills/demo/SKILL.md"));
+        assert!(paths.contains(&"assets/skills/demo/.meta.json"), "隐藏的真源文件要保留");
+        assert!(paths.contains(&"assets/skills/demo/workbench/package.json"));
+        assert!(paths.contains(&"assets/skills/demo/workbench/package-lock.json"));
+        assert!(paths.contains(&"assets/skills/demo/workbench/src/main.ts"));
+        assert!(
+            paths.contains(&"assets/skills/demo/workbench/keep.log"),
+            ".gitignore 的反选规则要生效"
+        );
+        assert!(!paths.iter().any(|path| path.contains("/node_modules/")));
+        assert!(!paths.contains(&"assets/skills/demo/workbench/dist/bundle.js"));
+        assert!(!paths.contains(&"assets/skills/demo/workbench/a.log"));
+    }
+
+    #[test]
+    fn skill_without_gitignore_still_skips_regenerable_install_artifacts() {
+        let (_dir, store, _index) = fixture();
+        let bare = store.root().join("assets/skills/bare");
+        std::fs::create_dir_all(bare.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(bare.join(".git")).unwrap();
+        std::fs::create_dir_all(bare.join("__pycache__")).unwrap();
+        std::fs::write(bare.join("SKILL.md"), "# bare\n").unwrap();
+        std::fs::write(bare.join("package.json"), "{}\n").unwrap();
+        std::fs::write(bare.join("node_modules/pkg/index.js"), "dep").unwrap();
+        std::fs::write(bare.join(".git/config"), "gitdir").unwrap();
+        std::fs::write(bare.join("__pycache__/x.pyc"), "pyc").unwrap();
+        std::fs::write(bare.join(".DS_Store"), "junk").unwrap();
+
+        // 没有 package.json 的 node_modules 可能是技能有意提交的依赖，不能误跳。
+        let vendored = store.root().join("assets/skills/vendored");
+        std::fs::create_dir_all(vendored.join("node_modules/pkg")).unwrap();
+        std::fs::write(vendored.join("SKILL.md"), "# vendored\n").unwrap();
+        std::fs::write(vendored.join("node_modules/pkg/index.js"), "dep").unwrap();
+
+        let inventory = managed_inventory(&store).unwrap();
+        let paths: Vec<&str> = inventory
+            .manifest_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(paths.contains(&"assets/skills/bare/package.json"));
+        assert!(paths.contains(&"assets/skills/vendored/node_modules/pkg/index.js"));
+        assert!(!paths.iter().any(|path| path.starts_with("assets/skills/bare/node_modules/")));
+        assert!(!paths.iter().any(|path| path.starts_with("assets/skills/bare/.git/")));
+        assert!(!paths.iter().any(|path| path.starts_with("assets/skills/bare/__pycache__/")));
+        assert!(!paths.contains(&"assets/skills/bare/.DS_Store"));
     }
 
     #[test]

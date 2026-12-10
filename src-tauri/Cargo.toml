@@ -31,6 +31,8 @@ thiserror = "2"
 dirs = "6"
 chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3"
+# Skill 备份按自带的 .gitignore 过滤依赖与构建产物；目标机按 README 重装即可
+ignore = "0.4"
 # Codex 会把旧会话压成 .jsonl.zst；流式解压，不整文件读入内存
 zstd = "0.13"
 # 会话 Markdown 导出用系统保存对话框选路径
