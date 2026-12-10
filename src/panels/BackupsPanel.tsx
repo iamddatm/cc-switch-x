@@ -367,7 +367,6 @@ export function BackupsPanel() {
   ): WebDavAccountInput[] =>
     (view?.webdavAccounts ?? []).map((account) => ({
       id: account.id,
-      name: account.name,
       baseUrl: account.baseUrl,
       username: account.username,
       remoteDir: account.remoteDir,

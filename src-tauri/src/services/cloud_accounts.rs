@@ -41,7 +41,6 @@ pub enum ImportMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebDavAccountPreview {
-    pub name: String,
     pub base_url: String,
     pub username: String,
     pub remote_dir: String,
@@ -81,8 +80,6 @@ struct Payload {
 struct PayloadAccount {
     #[serde(default)]
     id: String,
-    #[serde(default)]
-    name: String,
     #[serde(default)]
     base_url: String,
     #[serde(default)]
@@ -227,7 +224,6 @@ fn normalize_payload(payload: Payload) -> Result<(Vec<ImportedAccount>, Option<S
         accounts.push(ImportedAccount {
             account: WebDavAccount {
                 id,
-                name: raw.name.trim().to_string(),
                 base_url,
                 username,
                 remote_dir,
@@ -263,7 +259,6 @@ fn collect_payload(settings: &AppSettings, secrets: &Secrets) -> Result<Payload,
                     .unwrap_or_default()
                     .to_string(),
                 id: account.id,
-                name: account.name,
                 base_url: account.base_url,
                 username: account.username,
                 remote_dir: account.remote_dir,
@@ -301,7 +296,6 @@ pub fn preview_import_file(
         accounts: accounts
             .into_iter()
             .map(|imported| WebDavAccountPreview {
-                name: imported.account.name,
                 base_url: imported.account.base_url,
                 username: imported.account.username,
                 remote_dir: imported.account.remote_dir,
@@ -480,7 +474,6 @@ mod tests {
         Payload {
             accounts: vec![PayloadAccount {
                 id: "a".into(),
-                name: "坚果云 A".into(),
                 base_url: "https://dav.example.com/dav".into(),
                 username: "me".into(),
                 remote_dir: "ccswitchx".into(),
@@ -548,7 +541,6 @@ mod tests {
                 provider: CloudProvider::Webdav,
                 webdav_accounts: vec![WebDavAccount {
                     id: "local".into(),
-                    name: "本机账号".into(),
                     base_url: "https://local.example.com/dav".into(),
                     username: "local".into(),
                     remote_dir: "ccswitchx".into(),

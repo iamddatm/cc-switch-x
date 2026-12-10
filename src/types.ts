@@ -172,7 +172,6 @@ export type CloudProvider = "webdav" | "oss";
 /** 单个 WebDAV 账号的连接参数；密码只存在本机密钥文件里。 */
 export interface WebDavAccount {
   id: string;
-  name: string;
   baseUrl: string;
   username: string;
   remoteDir: string;
@@ -247,7 +246,6 @@ export type CloudTestInput = Pick<
 
 /** 账号导入预览：只含展示字段，不含密码。 */
 export interface WebDavAccountPreview {
-  name: string;
   baseUrl: string;
   username: string;
   remoteDir: string;

@@ -3051,14 +3051,12 @@ mod tests {
             webdav_accounts: vec![
                 crate::settings::WebDavAccount {
                     id: "a".into(),
-                    name: "A".into(),
                     base_url: server_a.base_url(),
                     username: "me".into(),
                     remote_dir: "ccswitchx".into(),
                 },
                 crate::settings::WebDavAccount {
                     id: "b".into(),
-                    name: "B".into(),
                     base_url: server_b.base_url(),
                     username: "me".into(),
                     remote_dir: "ccswitchx".into(),
@@ -3088,14 +3086,12 @@ mod tests {
             webdav_accounts: vec![
                 crate::settings::WebDavAccount {
                     id: "a".into(),
-                    name: "A".into(),
                     base_url: server_a.base_url(),
                     username: "me".into(),
                     remote_dir: "ccswitchx".into(),
                 },
                 crate::settings::WebDavAccount {
                     id: "b".into(),
-                    name: "B".into(),
                     base_url: server_b.base_url(),
                     username: "me".into(),
                     remote_dir: "ccswitchx".into(),

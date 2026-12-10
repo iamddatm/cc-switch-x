@@ -109,9 +109,6 @@ pub enum CloudProvider {
 #[serde(rename_all = "camelCase")]
 pub struct WebDavAccount {
     pub id: String,
-    /// 显示名；为空时界面用「用户名 @ 主机」兜底。
-    #[serde(default)]
-    pub name: String,
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
@@ -207,7 +204,6 @@ pub fn effective_webdav_accounts(cloud: &CloudBackupSettings) -> Vec<WebDavAccou
     }
     vec![WebDavAccount {
         id: LEGACY_WEBDAV_ACCOUNT_ID.to_string(),
-        name: "默认账号".to_string(),
         base_url: cloud.base_url.clone(),
         username: cloud.username.clone(),
         remote_dir: cloud.remote_dir.clone(),
@@ -857,7 +853,6 @@ mod tests {
         let cloud = CloudBackupSettings {
             webdav_accounts: vec![WebDavAccount {
                 id: "b".into(),
-                name: "B".into(),
                 base_url: "https://b.example.com/dav".into(),
                 username: "b".into(),
                 remote_dir: "ccswitchx".into(),
@@ -878,14 +873,12 @@ mod tests {
             webdav_accounts: vec![
                 WebDavAccount {
                     id: "a".into(),
-                    name: String::new(),
                     base_url: "https://a.example.com/dav".into(),
                     username: "a".into(),
                     remote_dir: "ccswitchx".into(),
                 },
                 WebDavAccount {
                     id: "b".into(),
-                    name: String::new(),
                     base_url: "https://b.example.com/dav".into(),
                     username: "b".into(),
                     remote_dir: "ccswitchx".into(),

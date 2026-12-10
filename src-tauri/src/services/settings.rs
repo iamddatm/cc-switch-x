@@ -151,7 +151,6 @@ pub fn set_proxy_at(
 #[serde(rename_all = "camelCase")]
 pub struct WebDavAccountView {
     pub id: String,
-    pub name: String,
     pub base_url: String,
     pub username: String,
     pub remote_dir: String,
@@ -192,8 +191,6 @@ pub struct CloudSettingsView {
 #[serde(rename_all = "camelCase")]
 pub struct WebDavAccountInput {
     pub id: String,
-    #[serde(default)]
-    pub name: String,
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
@@ -290,7 +287,6 @@ pub fn cloud_view(settings: &AppSettings, secrets: &Secrets) -> CloudSettingsVie
                 .get(&webdav_secret_ref(&account.id))
                 .is_some_and(|value| !value.is_empty()),
             id: account.id,
-            name: account.name,
             base_url: account.base_url,
             username: account.username,
             remote_dir: account.remote_dir,
@@ -367,7 +363,6 @@ fn prepare_webdav_account(
     Ok((
         WebDavAccount {
             id,
-            name: input.name.trim().to_string(),
             base_url,
             username,
             remote_dir,
@@ -458,7 +453,6 @@ pub fn set_cloud_settings_at(
         let (account, password) = prepare_webdav_account(
             WebDavAccountInput {
                 id: id.clone(),
-                name: "默认账号".into(),
                 base_url: input.base_url,
                 username: input.username,
                 remote_dir: input.remote_dir,
@@ -1898,7 +1892,6 @@ mod tests {
     fn account_input(id: &str, username: &str, password: Option<&str>) -> WebDavAccountInput {
         WebDavAccountInput {
             id: id.into(),
-            name: format!("账号 {id}"),
             base_url: format!("https://{id}.example.com/dav"),
             username: username.into(),
             remote_dir: "ccswitchx".into(),

@@ -47,7 +47,6 @@ export interface CloudDraft {
 
 interface WebDavForm {
   id: string;
-  name: string;
   baseUrl: string;
   username: string;
   remoteDir: string;
@@ -76,7 +75,6 @@ function freshAccountId(): string {
 function emptyAccount(): WebDavForm {
   return {
     id: freshAccountId(),
-    name: "",
     baseUrl: "",
     username: "",
     remoteDir: "ccswitchx",
@@ -91,7 +89,6 @@ function seedAccounts(cloud: CloudSettingsView): WebDavForm[] {
   if (cloud.webdavAccounts.length === 0) return [emptyAccount()];
   return cloud.webdavAccounts.map((account) => ({
     id: account.id,
-    name: account.name,
     baseUrl: account.baseUrl,
     username: account.username,
     remoteDir: account.remoteDir,
@@ -106,7 +103,6 @@ function seedAccounts(cloud: CloudSettingsView): WebDavForm[] {
 function isBlankNew(account: WebDavForm): boolean {
   return (
     account.isNew &&
-    !account.name.trim() &&
     !account.baseUrl.trim() &&
     !account.username.trim() &&
     !account.passwordDirty
@@ -114,7 +110,6 @@ function isBlankNew(account: WebDavForm): boolean {
 }
 
 function accountLabel(account: WebDavForm): string {
-  if (account.name.trim()) return account.name.trim();
   const host = account.baseUrl
     .replace(/^https?:\/\//, "")
     .split("/")[0]
@@ -274,7 +269,6 @@ export function CloudSection({
       return (
         !saved ||
         account.passwordDirty ||
-        account.name !== saved.name ||
         account.baseUrl !== saved.baseUrl ||
         account.username !== saved.username ||
         account.remoteDir !== saved.remoteDir
@@ -294,7 +288,6 @@ export function CloudSection({
   const draftFor = (target: CloudProvider): CloudDraft => {
     const accounts: WebDavAccountInput[] = payloadAccounts.map((account) => ({
       id: account.id,
-      name: account.name.trim(),
       baseUrl: account.baseUrl.trim(),
       username: account.username.trim(),
       remoteDir: account.remoteDir.trim(),
@@ -640,20 +633,6 @@ export function CloudSection({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-end gap-2">
-                    <Field
-                      label="账号名称"
-                      htmlFor="cloud-account-name"
-                      className="w-48"
-                    >
-                      <Input
-                        id="cloud-account-name"
-                        placeholder="例如：坚果云 A"
-                        value={selected?.name ?? ""}
-                        onChange={(event) =>
-                          updateSelected({ name: event.target.value })
-                        }
-                      />
-                    </Field>
                     <Field
                       label="WebDAV 地址"
                       htmlFor="cloud-base-url"
@@ -1204,10 +1183,10 @@ export function CloudSection({
                   className="rounded-control border border-border px-2 py-1 text-caption"
                 >
                   <span className="text-fg-1">
-                    {account.name || account.username || "未命名账号"}
+                    {account.username || "未命名账号"}
                   </span>
                   <span className="ml-2 text-fg-3">
-                    {account.username} @ {remoteHost(account.baseUrl)}
+                    @ {remoteHost(account.baseUrl)}
                   </span>
                   {!account.hasPassword && (
                     <span className="ml-2 text-warning-text">无密码</span>

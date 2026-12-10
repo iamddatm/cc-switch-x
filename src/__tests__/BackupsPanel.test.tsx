@@ -112,7 +112,6 @@ const commit = {
 
 const webdavAccountView = {
   id: "acc-a",
-  name: "坚果云 A",
   baseUrl: "https://dav.example.com/dav",
   username: "me",
   remoteDir: "ccswitchx",
@@ -194,7 +193,6 @@ function mockBase(git: GitStatus = healthyGit) {
   vi.mocked(api.previewWebdavAccountsImport).mockResolvedValue({
     accounts: [
       {
-        name: "坚果云 B",
         baseUrl: "https://dav-b.example.com/dav",
         username: "me-b",
         remoteDir: "ccswitchx",
@@ -284,7 +282,6 @@ function cloudInput(
     webdavAccounts: [
       {
         id: webdavAccountView.id,
-        name: webdavAccountView.name,
         baseUrl: webdavAccountView.baseUrl,
         username: webdavAccountView.username,
         remoteDir: webdavAccountView.remoteDir,
@@ -897,7 +894,6 @@ const twoAccountsView: CloudSettingsView = {
     webdavAccountView,
     {
       id: "acc-b",
-      name: "坚果云 B",
       baseUrl: "https://dav-b.example.com/dav",
       username: "me-b",
       remoteDir: "ccswitchx",
@@ -912,6 +908,9 @@ test("switches the active webdav account from the selector", async () => {
   render(<BackupsPanel />);
   await screen.findByText("云备份（WebDAV）");
 
+  expect(
+    screen.getByRole("option", { name: "me @ dav.example.com" }),
+  ).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("当前账号"), {
     target: { value: "acc-b" },
   });
@@ -925,9 +924,6 @@ test("adds a webdav account and saves the whole list", async () => {
   await screen.findByText("云备份（WebDAV）");
 
   fireEvent.click(within(webdavSection()).getByRole("button", { name: "新增" }));
-  fireEvent.change(screen.getByLabelText("账号名称"), {
-    target: { value: "坚果云 B" },
-  });
   fireEvent.change(screen.getByLabelText("WebDAV 地址"), {
     target: { value: "https://dav-b.example.com/dav" },
   });
@@ -945,7 +941,6 @@ test("adds a webdav account and saves the whole list", async () => {
   const input = vi.mocked(api.setCloudSettings).mock.calls[0][0];
   expect(input.webdavAccounts).toHaveLength(2);
   expect(input.webdavAccounts[1]).toMatchObject({
-    name: "坚果云 B",
     baseUrl: "https://dav-b.example.com/dav",
     username: "me-b",
     password: "pw-b",
