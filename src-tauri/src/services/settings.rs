@@ -409,6 +409,8 @@ pub fn set_cloud_settings_at(
             )));
         }
         let mut seen = HashSet::new();
+        // 同一地址 + 用户名视为同一账号（与导入合并的去重口径一致），列表里只能留一个。
+        let mut seen_endpoints: HashSet<(String, String)> = HashSet::new();
         // 第三项记录「密码被显式清空」：None 既可能是保留旧值，也可能是清空，落盘动作不同。
         let mut prepared = Vec::with_capacity(input.webdav_accounts.len());
         for raw in input.webdav_accounts {
@@ -418,6 +420,12 @@ pub fn set_cloud_settings_at(
                 return Err(AppError::InvalidInput(format!(
                     "WebDAV 账号 id 重复：{}",
                     account.id
+                )));
+            }
+            if !seen_endpoints.insert((account.base_url.clone(), account.username.clone())) {
+                return Err(AppError::InvalidInput(format!(
+                    "WebDAV 账号重复：{} @ {} 只能保留一个",
+                    account.username, account.base_url
                 )));
             }
             prepared.push((account, password, cleared));
@@ -2057,6 +2065,43 @@ mod tests {
         );
         assert!(saved.cloud.base_url.is_empty(), "旧字段不再承载数据");
         assert_eq!(secrets.get(&cloud_secret_ref()), Some("pw"));
+    }
+
+    #[test]
+    fn duplicate_webdav_endpoints_are_rejected() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let secrets_path = dir.path().join("secrets.local.json");
+
+        // 地址末尾斜杠归一化后与第一个账号相同，用户名也相同：只能保留一个。
+        let duplicate = WebDavAccountInput {
+            base_url: "https://a.example.com/dav/".into(),
+            ..account_input("b", "me-a", Some("pw-b"))
+        };
+        let error = set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            multi_account_input(
+                vec![account_input("a", "me-a", Some("pw-a")), duplicate],
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("只能保留一个"));
+
+        // 不同主机即使用户名相同也是不同账号。
+        set_cloud_settings_at(
+            &config,
+            &secrets_path,
+            multi_account_input(
+                vec![
+                    account_input("a", "me", Some("pw-a")),
+                    account_input("b", "me", Some("pw-b")),
+                ],
+                None,
+            ),
+        )
+        .unwrap();
     }
 
     #[test]

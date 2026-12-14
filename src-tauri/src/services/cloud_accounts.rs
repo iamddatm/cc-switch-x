@@ -207,6 +207,8 @@ fn normalize_payload(payload: Payload) -> Result<(Vec<ImportedAccount>, Option<S
         )));
     }
     let mut accounts = Vec::with_capacity(payload.accounts.len());
+    // 文件内同一地址 + 用户名只保留第一次出现的账号，与合并导入的去重口径一致。
+    let mut seen_endpoints: HashSet<(String, String)> = HashSet::new();
     for raw in payload.accounts {
         let id = raw.id.trim().to_string();
         if !id.is_empty() {
@@ -221,6 +223,9 @@ fn normalize_payload(payload: Payload) -> Result<(Vec<ImportedAccount>, Option<S
             return Err(invalid_file("账号文件里的账号缺少用户名"));
         }
         let remote_dir = webdav::validate_remote_dir(&raw.remote_dir)?;
+        if !seen_endpoints.insert((base_url.clone(), username.clone())) {
+            continue;
+        }
         accounts.push(ImportedAccount {
             account: WebDavAccount {
                 id,
@@ -606,6 +611,34 @@ mod tests {
             secrets.get(&webdav_secret_ref("local")).unwrap(),
             "pw-local"
         );
+    }
+
+    #[test]
+    fn replace_deduplicates_accounts_inside_the_file() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let secrets_path = dir.path().join("secrets.local.json");
+        let export = dir.path().join("accounts.json");
+        seed_settings(&config, &secrets_path);
+        let mut duplicated = payload();
+        let mut second = duplicated.accounts[0].clone();
+        second.id = "b".into();
+        second.password = "pw-b".into();
+        duplicated.accounts.push(second);
+        write_export(&export, "correct horse", &duplicated);
+
+        let (settings, secrets, _) = import_from_file(
+            &config,
+            &secrets_path,
+            &export,
+            "correct horse",
+            ImportMode::Replace,
+        )
+        .unwrap();
+        assert_eq!(settings.cloud.webdav_accounts.len(), 1);
+        assert_eq!(settings.cloud.webdav_accounts[0].id, "a");
+        assert_eq!(secrets.get(&webdav_secret_ref("a")).unwrap(), "pw-a");
+        assert!(secrets.get(&webdav_secret_ref("b")).is_none());
     }
 
     #[test]
