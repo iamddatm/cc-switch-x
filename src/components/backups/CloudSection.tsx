@@ -210,7 +210,6 @@ export function CloudSection({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPassphrase, setExportPassphrase] = useState("");
-  const [exportConfirm, setExportConfirm] = useState("");
   const [exporting, setExporting] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importPath, setImportPath] = useState<string | null>(null);
@@ -412,19 +411,10 @@ export function CloudSection({
   const startExport = () => {
     setDialogError(null);
     setExportPassphrase("");
-    setExportConfirm("");
     setExportOpen(true);
   };
 
   const confirmExport = async () => {
-    if (exportPassphrase.length < 8) {
-      setDialogError("加密口令至少需要 8 个字符");
-      return;
-    }
-    if (exportPassphrase !== exportConfirm) {
-      setDialogError("两次输入的口令不一致");
-      return;
-    }
     let path: string | null;
     try {
       path = await saveFile({
@@ -1098,15 +1088,6 @@ export function CloudSection({
               autoComplete="new-password"
               value={exportPassphrase}
               onChange={(event) => setExportPassphrase(event.target.value)}
-            />
-          </Field>
-          <Field label="确认口令" htmlFor="webdav-export-confirm">
-            <Input
-              id="webdav-export-confirm"
-              type="password"
-              autoComplete="new-password"
-              value={exportConfirm}
-              onChange={(event) => setExportConfirm(event.target.value)}
             />
           </Field>
           {dialogError && <Notice tone="danger">{dialogError}</Notice>}

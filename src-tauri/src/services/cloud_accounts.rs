@@ -25,7 +25,6 @@ const EXPORT_KDF: &str = "argon2id";
 const EXPORT_CIPHER: &str = "aes-256-gcm";
 /// 导入文件上限：账号文件只有几 KB，超过这个大小的一律当异常输入。
 const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
-const MIN_EXPORT_PASSPHRASE_LEN: usize = 8;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 
@@ -101,15 +100,6 @@ fn default_remote_dir() -> String {
 
 fn invalid_file(message: &str) -> AppError {
     AppError::InvalidInput(message.to_string())
-}
-
-fn validate_export_passphrase(passphrase: &str) -> Result<(), AppError> {
-    if passphrase.chars().count() < MIN_EXPORT_PASSPHRASE_LEN {
-        return Err(AppError::InvalidInput(format!(
-            "导出密码至少需要 {MIN_EXPORT_PASSPHRASE_LEN} 个字符"
-        )));
-    }
-    Ok(())
 }
 
 fn validate_import_passphrase(passphrase: &str) -> Result<(), AppError> {
@@ -280,7 +270,6 @@ pub fn export_to_file(
     output_path: &Path,
     passphrase: &str,
 ) -> Result<usize, AppError> {
-    validate_export_passphrase(passphrase)?;
     let settings = settings::load_from(config_path)?;
     let secrets = Secrets::load(secrets_path)?;
     let payload = collect_payload(&settings, &secrets)?;
@@ -515,12 +504,6 @@ mod tests {
         bytes[0] ^= 1;
         envelope.data = BASE64.encode(bytes);
         assert!(decrypt(&envelope, "correct horse").is_err());
-    }
-
-    #[test]
-    fn export_requires_a_long_enough_passphrase() {
-        assert!(validate_export_passphrase("short").is_err());
-        assert!(validate_export_passphrase("long enough").is_ok());
     }
 
     #[test]

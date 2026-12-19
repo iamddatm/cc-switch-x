@@ -969,7 +969,7 @@ test("deletes the active webdav account after confirmation", async () => {
   expect(input.activeWebdav).toBe("acc-b");
 });
 
-test("exports accounts after a passphrase is confirmed", async () => {
+test("exports accounts with a passphrase", async () => {
   vi.mocked(save).mockResolvedValue("C:/tmp/accounts.json");
   render(<BackupsPanel />);
   await screen.findByText("云备份（WebDAV）");
@@ -979,9 +979,6 @@ test("exports accounts after a passphrase is confirmed", async () => {
     name: "导出 WebDAV 账号",
   });
   fireEvent.change(within(dialog).getByLabelText("加密口令"), {
-    target: { value: "correct horse" },
-  });
-  fireEvent.change(within(dialog).getByLabelText("确认口令"), {
     target: { value: "correct horse" },
   });
   fireEvent.click(
