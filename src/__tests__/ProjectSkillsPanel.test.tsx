@@ -807,15 +807,15 @@ test("项目更新失败后可以只重试失败的项", async () => {
   expect(screen.queryByRole("button", { name: /^重试失败的/ })).not.toBeInTheDocument();
 });
 
-test("发现 tab 复用同一个市场面板，落点选择器给的是项目目录", async () => {
+test("发现来源页签复用同一个市场面板，落点选择器给的是项目目录", async () => {
   render(<ProjectSkillsPanel project={projectView()} />);
-  fireEvent.click(await screen.findByRole("tab", { name: /发现/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: "仓库" }));
   // 落点措辞来自作用域适配器：项目说「目录」，全局说「Agent」。
   expect(await screen.findByText("安装到：全部目录（2）")).toBeInTheDocument();
 });
 
 test("项目面板没有「未纳管」页签：那是用户级落点的扫描", async () => {
   render(<ProjectSkillsPanel project={projectView()} />);
-  await screen.findByRole("tab", { name: /发现/ });
+  await screen.findByRole("tab", { name: "仓库" });
   expect(screen.queryByRole("tab", { name: /未纳管/ })).not.toBeInTheDocument();
 });

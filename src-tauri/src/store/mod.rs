@@ -1,4 +1,5 @@
 pub mod atomic;
+mod file_lock;
 pub mod project_checks;
 pub mod projects;
 pub mod secrets;
@@ -6,6 +7,8 @@ pub mod secrets;
 use crate::domain::AssetType;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub(crate) use file_lock::{retry_file_busy, take_released_apps};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -353,14 +356,15 @@ fn staging_timestamp(name: &str) -> Option<i64> {
 }
 
 pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(to)?;
+    retry_file_busy(&[to], || fs::create_dir_all(to))?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        let source = entry.path();
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+            copy_dir(&source, &target)?;
         } else {
-            fs::copy(entry.path(), target)?;
+            retry_file_busy(&[&source, &target], || fs::copy(&source, &target))?;
         }
     }
     Ok(())
@@ -492,4 +496,5 @@ mod tests {
         assert!(!stale.exists());
         assert!(fresh.exists());
     }
+
 }

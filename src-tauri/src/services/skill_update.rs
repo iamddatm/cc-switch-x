@@ -1036,6 +1036,8 @@ fn update_one(
         };
     }
 
+    // 清掉上一项可能遗留的自动解除记录，下面的警告只反映本次更新。
+    let _ = crate::store::take_released_apps();
     let staging = match sink.dest().staging(&format!("update-{}", target.id)) {
         Ok(path) => path,
         Err(error) => return failed(target, error.to_string(), None),
@@ -1057,10 +1059,17 @@ fn update_one(
         sink.after_update(target, branch, &matched.relative_path, &remote_hash);
         Ok(())
     })();
+    let released = crate::store::take_released_apps();
 
     match result {
         Ok(()) => {
-            let warnings = sink.dest().after_write(&target.id);
+            let mut warnings = sink.dest().after_write(&target.id);
+            if !released.is_empty() {
+                warnings.push(format!(
+                    "已自动结束占用文件的程序：{}",
+                    released.join("、")
+                ));
+            }
             let _ = fs::remove_dir_all(&staging);
             SkillUpdateOutcome {
                 id: target.id.clone(),
@@ -1073,7 +1082,12 @@ fn update_one(
         }
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
-            failed(target, error.to_string(), backup)
+            let suffix = if released.is_empty() {
+                String::new()
+            } else {
+                format!("（已自动结束占用程序：{}）", released.join("、"))
+            };
+            failed(target, format!("{error}{suffix}"), backup)
         }
     }
 }

@@ -912,15 +912,15 @@ pub(crate) fn replace_dir(
         return Ok(());
     }
     let trash = staging_root.join("old");
-    fs::rename(target, &trash)?;
-    match fs::rename(prepared, target) {
+    crate::store::retry_file_busy(&[target], || fs::rename(target, &trash))?;
+    match crate::store::retry_file_busy(&[prepared, target], || fs::rename(prepared, target)) {
         Ok(()) => {
             let _ = fs::remove_dir_all(&trash);
             Ok(())
         }
         Err(error) => {
             // 新目录没换上去，必须把旧目录放回原位。
-            let _ = fs::rename(&trash, target);
+            let _ = crate::store::retry_file_busy(&[&trash, target], || fs::rename(&trash, target));
             Err(error.into())
         }
     }

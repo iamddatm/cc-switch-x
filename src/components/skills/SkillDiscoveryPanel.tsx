@@ -6,7 +6,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { Download, ExternalLink, RefreshCw, Sparkles } from "lucide-react";
+import { CircleHelp, Download, ExternalLink, RefreshCw, Sparkles } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
   AssetSummary,
@@ -16,26 +16,27 @@ import type {
   SkillsShSkill,
 } from "../../types";
 import type { SkillDeployTarget, SkillScope } from "./skillScope";
+import { AgentGlyph } from "../agents/AgentGlyph";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Checkbox } from "../ui/Checkbox";
-import { CheckOption, CheckPopover } from "../ui/CheckPopover";
+import { CheckOption } from "../ui/CheckPopover";
 import { EmptyState } from "../ui/EmptyState";
 import { IconButton } from "../ui/IconButton";
 import { Notice } from "../ui/Notice";
 import { Popover } from "../ui/Popover";
-import { SegmentedControl } from "../ui/SegmentedControl";
 import { RepoManagerSheet } from "./RepoManagerSheet";
 
 /**
- * 发现视图的三个页签。趋势榜单独占一个：它要真的去抓 skills.sh，
+ * 发现页的三个来源。它们已提升为 Skills 面板的一级页签；这里保留来源值用来
+ * 决定加载与渲染哪一份数据。趋势榜单独占一个：它要真的去抓 skills.sh，
  * 不能因为是「默认视图」就在用户只是想搜索时被拉一次。
  */
 export type SkillDiscoverySource = "repos" | "skillssh" | "trend";
 
 /**
  * 搜索框属于视图级操作，由面板放在页签行右侧统一渲染；
- * 发现页只持有来源页签与关键词，便于搜索框在已安装/发现两处位置一致。
+ * 发现页只持有来源与关键词，便于搜索框在已安装/发现来源两处位置一致。
  */
 export interface SkillDiscoverySearch {
   source: SkillDiscoverySource;
@@ -720,17 +721,6 @@ export const SkillDiscoveryPanel = forwardRef<
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-2 px-6 py-2">
-        <SegmentedControl<SkillDiscoverySource>
-          ariaLabel="Skill 发现来源"
-          size="sm"
-          value={source}
-          onValueChange={onSourceChange}
-          items={[
-            { value: "repos", label: `仓库 · ${selectedRepoKeys.size}` },
-            { value: "skillssh", label: "skills.sh" },
-            { value: "trend", label: "趋势" },
-          ]}
-        />
         {source === "repos" && (
           <>
             {/* 页签已叫「仓库」，这里强调是具体仓库的勾选，避免两个同名入口。 */}
@@ -817,20 +807,63 @@ export const SkillDiscoveryPanel = forwardRef<
           只看未安装
         </label>
         <div className="flex-1" />
-        <CheckPopover variant="quiet" label={`安装到：${targetLabel}`}>
+        <Popover
+          label={
+            <span
+              className="min-w-0 max-w-[260px] truncate"
+              title={`安装到：${targetLabel}`}
+            >
+              安装到：{targetLabel}
+            </span>
+          }
+          panelClassName="w-[300px] p-3"
+        >
           {targets.options.length === 0 ? (
             <p className="px-1.5 py-1 text-caption text-fg-3">{targets.emptyHint}</p>
           ) : (
-            targets.options.map((target) => (
-              <CheckOption
-                key={target.key}
-                label={target.label}
-                checked={!deselectedTargets.has(target.key)}
-                onChange={(checked) => toggleTarget(target.key, checked)}
-              />
-            ))
+            <>
+              <div className="mb-2.5 flex items-center gap-1">
+                <h3 className="text-caption font-semibold text-fg-2">
+                  {scope.kind === "store"
+                    ? "安装后在这些应用里启用"
+                    : "安装后在这些目录里渲染"}
+                </h3>
+                <span
+                  title={
+                    scope.kind === "store"
+                      ? "只影响安装后自动启用的 Agent；未勾选的仍会装进中央库真源，之后可在「已安装」里调整。"
+                      : "只影响安装后自动渲染的目录；未勾选的仍会装进项目真源，之后可在同步时调整。"
+                  }
+                  aria-label="安装到说明"
+                  className="inline-flex shrink-0 items-center text-fg-3"
+                >
+                  <CircleHelp size={13} aria-hidden />
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+                {targets.options.map((target) => (
+                  <label
+                    key={target.key}
+                    className="flex h-7 min-w-0 cursor-pointer items-center gap-2 rounded-control px-1 text-body text-fg-1 transition-colors hover:bg-subtle"
+                    title={target.label}
+                  >
+                    <Checkbox
+                      checked={!deselectedTargets.has(target.key)}
+                      onChange={(event) => toggleTarget(target.key, event.target.checked)}
+                    />
+                    <AgentGlyph
+                      agentId={target.key}
+                      label={target.label}
+                      size={16}
+                      className="bg-surface"
+                    />
+                    <span className="truncate">{target.label}</span>
+                  </label>
+                ))}
+              </div>
+            </>
           )}
-        </CheckPopover>
+        </Popover>
         {source === "skillssh" && (
           <Button size="sm" loading={shLoading} onClick={() => void submitSh(0)}>
             搜索

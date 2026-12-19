@@ -18,7 +18,7 @@ import { SkillFormSheet } from "../components/skills/SkillFormSheet";
 import { SkillInstallSheet } from "../components/skills/SkillInstallSheet";
 import { SkillSourceBadge } from "../components/skills/SkillSourceBadge";
 import { SkillRepoFilter } from "../components/skills/SkillRepoFilter";
-import { SkillViewTabs, type SkillView } from "../components/skills/SkillViewTabs";
+import { isDiscoveryView, SkillViewTabs, type SkillView } from "../components/skills/SkillViewTabs";
 import { useSkillFilters } from "../components/skills/useSkillFilters";
 import { projectRow, projectScope } from "../components/skills/skillScope";
 import { checkFailureLines } from "../components/skills/skillFilters";
@@ -737,7 +737,10 @@ export function ProjectSkillsPanel({ project }: { project: ProjectView }) {
         installedCount={rows.length}
         onSelect={(next) => {
           setView(next);
-          if (next === "discover") setDiscoverMounted(true);
+          if (isDiscoveryView(next)) {
+            setDiscoverSource(next);
+            setDiscoverMounted(true);
+          }
         }}
         trailing={
           view === "installed" ? (
@@ -748,17 +751,15 @@ export function ProjectSkillsPanel({ project }: { project: ProjectView }) {
               placeholder="搜索名称、描述、来源或仓库…"
               ariaLabel="搜索 Skill"
             />
-          ) : view === "discover" && discoverSource !== "trend" ? (
+          ) : isDiscoveryView(view) && view !== "trend" ? (
             <SearchField
               className="w-[240px]"
               value={discoverQuery}
               onValueChange={setDiscoverQuery}
-              placeholder={
-                discoverSource === "skillssh" ? "搜索 skills.sh…" : "搜索 Skill 或仓库…"
-              }
+              placeholder={view === "skillssh" ? "搜索 skills.sh…" : "搜索 Skill 或仓库…"}
               ariaLabel="搜索可发现的 Skill"
               onKeyDown={(event) => {
-                if (event.key === "Enter" && discoverSource === "skillssh") {
+                if (event.key === "Enter" && view === "skillssh") {
                   discoveryRef.current?.submitSearch();
                 }
               }}
@@ -1155,7 +1156,7 @@ export function ProjectSkillsPanel({ project }: { project: ProjectView }) {
       </div>
 
       {discoverMounted && (
-        <div className={view === "discover" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        <div className={isDiscoveryView(view) ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
           <SkillDiscoveryPanel
             ref={discoveryRef}
             installedItems={rows}
@@ -1174,7 +1175,10 @@ export function ProjectSkillsPanel({ project }: { project: ProjectView }) {
             }}
             search={{
               source: discoverSource,
-              onSourceChange: setDiscoverSource,
+              onSourceChange: (next) => {
+                setDiscoverSource(next);
+                setView(next);
+              },
               query: discoverQuery,
               onQueryChange: setDiscoverQuery,
             }}

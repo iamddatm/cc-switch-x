@@ -20,7 +20,7 @@ import { SkillUnmanagedPanel } from "../components/skills/SkillUnmanagedPanel";
 import { originRepoLabel, skillSourceUrl, SkillSourceBadge } from "../components/skills/SkillSourceBadge";
 import { SkillFormSheet } from "../components/skills/SkillFormSheet";
 import { SkillRepoFilter } from "../components/skills/SkillRepoFilter";
-import { SkillViewTabs, type SkillView } from "../components/skills/SkillViewTabs";
+import { isDiscoveryView, SkillViewTabs, type SkillView } from "../components/skills/SkillViewTabs";
 import { useSkillFilters } from "../components/skills/useSkillFilters";
 import { storeScope } from "../components/skills/skillScope";
 import { checkFailureLines } from "../components/skills/skillFilters";
@@ -116,7 +116,6 @@ export function SkillsPanel() {
   const [unmanaged, setUnmanaged] = useState<UnmanagedSkillReport | null>(null);
   const [unmanagedLoading, setUnmanagedLoading] = useState(false);
   const [unmanagedError, setUnmanagedError] = useState<string | null>(null);
-  const [dismissedUnmanaged, setDismissedUnmanaged] = useState<number | null>(null);
   const [agentFilter, setAgentFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "on" | "off">("all");
   const [sortOrder, setSortOrder] = useState<SkillSort>("usageDesc");
@@ -207,8 +206,11 @@ export function SkillsPanel() {
       const report = result.report;
       const failed = report.outcomes.filter((outcome) => outcome.status === "failed");
       const succeeded = report.outcomes.length - failed.length;
+      // 有失败时只留失败提示（自带重试），不要再叠一条「更新完成」的成功横幅。
       setActionMessage(
-        `更新完成：成功 ${succeeded} 个${failed.length ? `，失败 ${failed.length} 个` : ""}。旧版本已备份到 backups/skills（保留最近 20 份）。`,
+        failed.length === 0
+          ? `更新完成：成功 ${succeeded} 个。旧版本已备份到 backups/skills（保留最近 20 份）。`
+          : null,
       );
       setUpdateFailure(
         failed.length > 0
@@ -676,7 +678,10 @@ export function SkillsPanel() {
         unmanagedCount={unmanagedCount}
         onSelect={(next) => {
           setView(next);
-          if (next === "discover") setDiscoverMounted(true);
+          if (isDiscoveryView(next)) {
+            setDiscoverSource(next);
+            setDiscoverMounted(true);
+          }
           if (next === "unmanaged") setUnmanagedMounted(true);
         }}
         trailing={
@@ -688,17 +693,15 @@ export function SkillsPanel() {
               placeholder="搜索名称、描述、来源或仓库…"
               ariaLabel="搜索 Skill"
             />
-          ) : view === "discover" && discoverSource !== "trend" ? (
+          ) : isDiscoveryView(view) && view !== "trend" ? (
             <SearchField
               className="w-[240px]"
               value={discoverQuery}
               onValueChange={setDiscoverQuery}
-              placeholder={
-                discoverSource === "skillssh" ? "搜索 skills.sh…" : "搜索 Skill 或仓库…"
-              }
+              placeholder={view === "skillssh" ? "搜索 skills.sh…" : "搜索 Skill 或仓库…"}
               ariaLabel="搜索可发现的 Skill"
               onKeyDown={(event) => {
-                if (event.key === "Enter" && discoverSource === "skillssh") {
+                if (event.key === "Enter" && view === "skillssh") {
                   discoveryRef.current?.submitSearch();
                 }
               }}
@@ -773,6 +776,7 @@ export function SkillsPanel() {
             />
             <span className="text-caption text-fg-3">
               {visible.length} / {items.length} 个 Skill
+              {checkReport && updatesCount === 0 && checkFailures.length === 0 && " · 已是最新"}
               {usageLoading && " · 统计刷新中…"}
             </span>
           </div>
@@ -784,29 +788,6 @@ export function SkillsPanel() {
         onRepair={() => setPendingRepair(true)}
         onRescan={deployment.rescan}
       />
-
-      {unmanagedCount > 0 && items.length > 0 && dismissedUnmanaged !== unmanagedCount && (
-        <div className="px-6 pb-3">
-          <Notice tone="warning">
-            <div className="flex flex-wrap items-center gap-2">
-              <span>发现 {unmanagedCount} 个未纳管 Skill（含手工放的与别处装的）。</span>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  setView("unmanaged");
-                  setUnmanagedMounted(true);
-                }}
-              >
-                查看并导入
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setDismissedUnmanaged(unmanagedCount)}>
-                知道了
-              </Button>
-            </div>
-          </Notice>
-        </div>
-      )}
 
       {(error || actionError || checkError || actionMessage || updateFailure) && (
         <FeedbackBar>
@@ -844,31 +825,9 @@ export function SkillsPanel() {
             正在后台更新 {updateJob.ids.length} 个 Skill…可以继续使用其他页面，完成后会在这里提示结果。
           </Notice>
         )}
-        {checkReport && (
-          <div className="mb-3 space-y-2">
-            {checkReport.updates.length > 0 ? (
-              <Notice tone="warning">
-                发现 {checkReport.updates.length} 个可更新
-                {checkReport.upToDate.length > 0
-                  ? `，${checkReport.upToDate.length} 个已是最新`
-                  : ""}
-                。
-              </Notice>
-            ) : checkFailures.length === 0 ? (
-              <Notice tone="success">
-                已检查 {checkReport.upToDate.length} 个，全部是最新。
-              </Notice>
-            ) : (
-              <Notice tone="warning">本次没有发现可更新项，但有检查失败。</Notice>
-            )}
-            {checkReport.skipped.length > 0 && (
-              <Notice tone="info">
-                {checkReport.skipped.length} 个 Skill 没有可检查的 GitHub 上游，已跳过。
-              </Notice>
-            )}
-            {checkFailures.length > 0 && (
-              <Notice tone="danger">{checkFailures.join("；")}</Notice>
-            )}
+        {checkReport && checkFailures.length > 0 && (
+          <div className="mb-3">
+            <Notice tone="danger">{checkFailures.join("；")}</Notice>
           </div>
         )}
         {selectedItems.length > 0 && (
@@ -1040,7 +999,7 @@ export function SkillsPanel() {
       </div>
 
       {discoverMounted && (
-        <div className={view === "discover" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        <div className={isDiscoveryView(view) ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
           <SkillDiscoveryPanel
             ref={discoveryRef}
             installedItems={items}
@@ -1059,7 +1018,10 @@ export function SkillsPanel() {
             }}
             search={{
               source: discoverSource,
-              onSourceChange: setDiscoverSource,
+              onSourceChange: (next) => {
+                setDiscoverSource(next);
+                setView(next);
+              },
               query: discoverQuery,
               onQueryChange: setDiscoverQuery,
             }}

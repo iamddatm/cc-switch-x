@@ -1,11 +1,24 @@
 import type { ReactNode } from "react";
 import { cn } from "../../lib/cn";
+import type { SkillDiscoverySource } from "./SkillDiscoveryPanel";
 
 /**
- * Skills 面板的视图。`unmanaged` 只有用户级面板有：项目级的「未跟踪」走的是
- * 另一套台账，不在这里出现。
+ * Skills 面板的视图：已安装、发现页的三个来源（仓库 / skills.sh / 趋势）、未纳管。
+ * 发现来源直接作为一级页签，不再在发现页里再套一层来源切换。
+ * `unmanaged` 只有用户级面板有：项目级的「未跟踪」走的是另一套台账，不在这里出现。
  */
-export type SkillView = "installed" | "discover" | "unmanaged";
+export type SkillView = "installed" | SkillDiscoverySource | "unmanaged";
+
+/** 当前视图是否属于发现来源（对应 SkillDiscoveryPanel 的 source）。 */
+export function isDiscoveryView(view: SkillView): view is SkillDiscoverySource {
+  return view === "repos" || view === "skillssh" || view === "trend";
+}
+
+const DISCOVERY_TABS: { value: SkillDiscoverySource; label: string }[] = [
+  { value: "repos", label: "仓库" },
+  { value: "skillssh", label: "skills.sh" },
+  { value: "trend", label: "趋势" },
+];
 
 /**
  * Skills 面板的视图切换。用户级与项目级两处形状一致，
@@ -50,15 +63,18 @@ export function SkillViewTabs({
         已安装
         <span className="ms-1.5 text-caption text-fg-3">{installedCount}</span>
       </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={view === "discover"}
-        onClick={() => onSelect("discover")}
-        className={tabClass(view === "discover")}
-      >
-        发现
-      </button>
+      {DISCOVERY_TABS.map((tab) => (
+        <button
+          key={tab.value}
+          type="button"
+          role="tab"
+          aria-selected={view === tab.value}
+          onClick={() => onSelect(tab.value)}
+          className={tabClass(view === tab.value)}
+        >
+          {tab.label}
+        </button>
+      ))}
       {unmanagedCount !== undefined && (
         <button
           type="button"

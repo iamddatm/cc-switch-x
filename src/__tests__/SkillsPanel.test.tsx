@@ -571,7 +571,7 @@ test("deleting a skill goes through uninstallSkills and mentions the backup", as
 
 test("discovers repo skills and installs to all enabled agents", async () => {
   render(<SkillsPanel />);
-  fireEvent.click(await screen.findByRole("tab", { name: /发现/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: "仓库" }));
 
   expect(await screen.findByText("pdf")).toBeInTheDocument();
   expect(api.discoverSkills).toHaveBeenCalled();
@@ -600,7 +600,7 @@ test("discovers repo skills and installs to all enabled agents", async () => {
 
 test("adds a repository from the manager sheet", async () => {
   render(<SkillsPanel />);
-  fireEvent.click(await screen.findByRole("tab", { name: /发现/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: "仓库" }));
   await screen.findByText("pdf");
   // 管理仓库收进了发现页仓库下拉的底部（已安装面板藏在 DOM 里，labels 不同）。
   fireEvent.click(screen.getByRole("button", { name: "选择仓库：1/1" }));
@@ -621,10 +621,7 @@ test("adds a repository from the manager sheet", async () => {
 
 test("searches skills.sh and installs by skill id", async () => {
   render(<SkillsPanel />);
-  fireEvent.click(await screen.findByRole("tab", { name: /发现/ }));
-  await screen.findByText("pdf");
-
-  fireEvent.click(screen.getByRole("button", { name: "skills.sh" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "skills.sh" }));
   fireEvent.change(screen.getByLabelText("搜索可发现的 Skill"), {
     target: { value: "pdf" },
   });
@@ -650,10 +647,7 @@ test("searches skills.sh and installs by skill id", async () => {
 
 test("点 skills.sh 只准备搜索，不抓趋势榜", async () => {
   render(<SkillsPanel />);
-  fireEvent.click(await screen.findByRole("tab", { name: /发现/ }));
-  await screen.findByText("pdf");
-
-  fireEvent.click(screen.getByRole("button", { name: "skills.sh" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "skills.sh" }));
   expect(await screen.findByText("搜索 skills.sh")).toBeInTheDocument();
   expect(api.listSkillsShTrending).not.toHaveBeenCalled();
 
@@ -669,17 +663,13 @@ test("点 skills.sh 只准备搜索，不抓趋势榜", async () => {
 
 test("点「趋势」页签才请求趋势榜，且已有内容时不重复抓", async () => {
   render(<SkillsPanel />);
-  fireEvent.click(await screen.findByRole("tab", { name: /发现/ }));
-  await screen.findByText("pdf");
-  expect(api.listSkillsShTrending).not.toHaveBeenCalled();
-
-  fireEvent.click(screen.getByRole("button", { name: "趋势" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "趋势" }));
   expect(await screen.findByText(/skills\.sh 趋势榜 · 近 24 小时/)).toBeInTheDocument();
   expect(await screen.findByText("trending-demo")).toBeInTheDocument();
   expect(api.listSkillsShTrending).toHaveBeenCalledWith(0);
 
-  fireEvent.click(screen.getByRole("button", { name: "skills.sh" }));
-  fireEvent.click(screen.getByRole("button", { name: "趋势" }));
+  fireEvent.click(screen.getByRole("tab", { name: "skills.sh" }));
+  fireEvent.click(screen.getByRole("tab", { name: "趋势" }));
   expect(api.listSkillsShTrending).toHaveBeenCalledTimes(1);
 
   // 趋势页签没有搜索框：它只做榜单浏览。
@@ -773,10 +763,10 @@ test("installed-source repos are offered but only fetched when checked", async (
   });
 
   render(<SkillsPanel />);
-  fireEvent.click(await screen.findByRole("tab", { name: /发现/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: "仓库" }));
 
   // 默认只读配置仓库；已安装来源出现在候选列表里，但未勾选、未下载。
-  expect(await screen.findByRole("button", { name: "仓库 · 1" })).toBeInTheDocument();
+  expect(await screen.findByRole("tab", { name: "仓库" })).toHaveAttribute("aria-selected", "true");
   fireEvent.click(await screen.findByRole("button", { name: "选择仓库：1/2" }));
   const checkbox = await screen.findByRole("checkbox", { name: "iamddatm/skills" });
   expect(checkbox).not.toBeChecked();
@@ -795,7 +785,7 @@ test("installed-source repos are offered but only fetched when checked", async (
 
 test("discovery rows can open the matching repo directory on github", async () => {
   render(<SkillsPanel />);
-  fireEvent.click(await screen.findByRole("tab", { name: /发现/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: "仓库" }));
 
   const links = await screen.findAllByRole("button", { name: "在 GitHub 打开" });
   fireEvent.click(links[0]);
@@ -1100,15 +1090,12 @@ function unmanagedFixture(overrides: Partial<UnmanagedSkillReport> = {}): Unmana
   };
 }
 
-test("the unmanaged tab counts the scan result and banners the installed view", async () => {
+test("the unmanaged tab counts the scan result without a banner in the installed view", async () => {
   vi.mocked(api.scanUnmanagedSkills).mockResolvedValue(unmanagedFixture());
   render(<SkillsPanel />);
 
   const tab = await screen.findByRole("tab", { name: /未纳管/ });
   expect(tab).toHaveTextContent("1");
-  expect(screen.getByText(/发现 1 个未纳管 Skill/)).toBeInTheDocument();
-
-  fireEvent.click(screen.getByRole("button", { name: "知道了" }));
   expect(screen.queryByText(/发现 1 个未纳管 Skill/)).not.toBeInTheDocument();
 });
 
