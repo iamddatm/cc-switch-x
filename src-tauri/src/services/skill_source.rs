@@ -619,6 +619,21 @@ impl<'a> SkillSink<'a> {
             .find(|candidate| self.entry_dir(candidate).map(|path| !path.exists()).unwrap_or(false))
     }
 
+    /// 更新/覆盖替换目录时，本地工作目录挪出真源后的落点（位于 store 的 `local/`，
+    /// 不参与任何跨设备同步与备份）。
+    pub fn local_evacuation_root(&self, id: &str) -> Result<PathBuf, AppError> {
+        let stamp = chrono::Utc::now().timestamp_millis().to_string();
+        let base = self.store().root().join("local").join("skill-local");
+        Ok(match self {
+            SkillSink::Store { .. } => base.join("skills").join(id).join(stamp),
+            SkillSink::Project { paths, .. } => base
+                .join("projects")
+                .join(&paths.id)
+                .join(id)
+                .join(stamp),
+        })
+    }
+
     /// 是否要在 skill 目录里写 `.meta.json`（见类型文档第 4 点）。
     pub fn writes_meta(&self) -> bool {
         matches!(self, SkillSink::Store { .. })
@@ -762,7 +777,7 @@ fn install_one(
         }
     };
     let prepared = staging_root.join("prepared");
-    let result = (|| -> Result<(), AppError> {
+    let result = (|| -> Result<Option<PathBuf>, AppError> {
         copy_dir(&source_dir, &prepared)?;
         // 来源目录如果是别处 copy 部署过的（自带 `.ccswitchx`），标记记的是那台机器的
         // 绝对路径：跟着提交进真源会让副本自称是他人的部署，也会污染目录指纹造成假 diff。
@@ -774,13 +789,16 @@ fn install_one(
             meta.updated_at = Some(now_ms());
             write_meta(&prepared, &meta)?;
         }
-        replace_dir(&target, &prepared, &staging_root)?;
-        Ok(())
+        let evacuation_root = sink.local_evacuation_root(&final_id)?;
+        replace_dir(&target, &prepared, &staging_root, Some(&evacuation_root))
     })();
 
     match result {
-        Ok(()) => {
-            let warnings = sink.after_write(&final_id);
+        Ok(evacuated) => {
+            let mut warnings = sink.after_write(&final_id);
+            if let Some(warning) = evacuation_warning(evacuated.as_deref()) {
+                warnings.push(warning);
+            }
             let _ = fs::remove_dir_all(&staging_root);
             outcome(
                 if overwriting {
@@ -899,28 +917,50 @@ pub(crate) fn new_staging_dir(store: &Store, prefix: &str) -> Result<PathBuf, Ap
     Ok(path)
 }
 
+/// 本地工作目录被迁出真源后给用户的提示，注明落点方便手动移回。
+pub(crate) fn evacuation_warning(dest: Option<&Path>) -> Option<String> {
+    dest.map(|dest| format!("已把本地工作目录迁出到：{}", dest.display()))
+}
+
 pub(crate) fn replace_dir(
     target: &Path,
     prepared: &Path,
     staging_root: &Path,
-) -> Result<(), AppError> {
+    local_dest: Option<&Path>,
+) -> Result<Option<PathBuf>, AppError> {
     if !target.exists() {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::rename(prepared, target)?;
-        return Ok(());
+        return Ok(None);
     }
+    // 整目录替换前先把本地工作目录/依赖迁出到 local/，替换失败时原路放回。
+    let evacuation = match local_dest {
+        Some(dest) => crate::store::skill_tree::evacuate_local_entries(target, dest)?,
+        None => None,
+    };
     let trash = staging_root.join("old");
-    crate::store::retry_file_busy(&[target], || fs::rename(target, &trash))?;
+    if let Err(error) = crate::store::retry_file_busy(&[target], || fs::rename(target, &trash)) {
+        if let Some(evacuation) = evacuation {
+            let _ = evacuation.restore();
+        }
+        return Err(error.into());
+    }
     match crate::store::retry_file_busy(&[prepared, target], || fs::rename(prepared, target)) {
         Ok(()) => {
             let _ = fs::remove_dir_all(&trash);
-            Ok(())
+            Ok(evacuation.map(|evacuation| evacuation.dest_root().to_path_buf()))
         }
         Err(error) => {
-            // 新目录没换上去，必须把旧目录放回原位。
-            let _ = crate::store::retry_file_busy(&[&trash, target], || fs::rename(&trash, target));
+            // 新目录没换上去，必须把旧目录放回原位，再把迁出的本地内容放回旧目录。
+            let restored =
+                crate::store::retry_file_busy(&[&trash, target], || fs::rename(&trash, target));
+            if restored.is_ok() {
+                if let Some(evacuation) = evacuation {
+                    let _ = evacuation.restore();
+                }
+            }
             Err(error.into())
         }
     }
@@ -1670,5 +1710,55 @@ mod tests {
                 .relative_path,
             "skills/pdf"
         );
+    }
+
+    #[test]
+    fn replace_dir_evacuates_local_entries_before_swapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("skill");
+        std::fs::create_dir_all(target.join("workbench/node_modules/pkg")).unwrap();
+        std::fs::write(target.join("SKILL.md"), "v1\n").unwrap();
+        std::fs::write(target.join("workbench/package.json"), "{}\n").unwrap();
+        std::fs::write(target.join("workbench/.gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(target.join("workbench/node_modules/pkg/index.js"), "dep").unwrap();
+
+        let prepared = dir.path().join("prepared");
+        std::fs::create_dir_all(&prepared).unwrap();
+        std::fs::write(prepared.join("SKILL.md"), "v2\n").unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let dest = dir.path().join("local/out");
+
+        let evacuated = replace_dir(&target, &prepared, &staging, Some(&dest))
+            .unwrap()
+            .expect("应当迁出本地依赖");
+        assert_eq!(std::fs::read_to_string(target.join("SKILL.md")).unwrap(), "v2\n");
+        assert!(!target.join("workbench/node_modules").exists());
+        assert!(dest.join("workbench/node_modules/pkg/index.js").is_file());
+        assert_eq!(evacuated, dest);
+    }
+
+    #[test]
+    fn replace_dir_rolls_back_evacuation_when_swap_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("skill");
+        std::fs::create_dir_all(target.join("workbench/node_modules/pkg")).unwrap();
+        std::fs::write(target.join("SKILL.md"), "v1\n").unwrap();
+        std::fs::write(target.join("workbench/package.json"), "{}\n").unwrap();
+        std::fs::write(target.join("workbench/.gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(target.join("workbench/node_modules/pkg/index.js"), "dep").unwrap();
+
+        let prepared = dir.path().join("missing-prepared");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let dest = dir.path().join("local/out");
+
+        assert!(replace_dir(&target, &prepared, &staging, Some(&dest)).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("SKILL.md")).unwrap(), "v1\n");
+        assert!(
+            target.join("workbench/node_modules/pkg/index.js").is_file(),
+            "替换失败要把迁出的本地依赖原路放回"
+        );
+        assert!(!dest.exists());
     }
 }

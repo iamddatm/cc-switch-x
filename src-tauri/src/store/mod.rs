@@ -3,6 +3,7 @@ mod file_lock;
 pub mod project_checks;
 pub mod projects;
 pub mod secrets;
+pub(crate) mod skill_tree;
 
 use crate::domain::AssetType;
 use std::fs;
@@ -355,16 +356,28 @@ fn staging_timestamp(name: &str) -> Option<i64> {
         .find(|value| *value > 1_000_000_000_000)
 }
 
+/// 按跨机可移植口径复制目录：遵循技能自带 `.gitignore`，跳过链接与生成物。
 pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     retry_file_busy(&[to], || fs::create_dir_all(to))?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let source = entry.path();
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&source, &target)?;
-        } else {
-            retry_file_busy(&[&source, &target], || fs::copy(&source, &target))?;
+    let walker = skill_tree::skill_walker(from, false);
+    for entry in walker.build() {
+        let entry = entry.map_err(|error| std::io::Error::other(error.to_string()))?;
+        let path = entry.path();
+        let relative = match path.strip_prefix(from) {
+            Ok(relative) if !relative.as_os_str().is_empty() => relative,
+            _ => continue,
+        };
+        let target = to.join(relative);
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            retry_file_busy(&[&target], || fs::create_dir_all(&target))?;
+        } else if file_type.is_file() {
+            if let Some(parent) = target.parent() {
+                retry_file_busy(&[parent], || fs::create_dir_all(parent))?;
+            }
+            retry_file_busy(&[path, &target], || fs::copy(path, &target))?;
         }
     }
     Ok(())
@@ -477,6 +490,60 @@ mod tests {
             std::fs::read(other.join("note")).is_ok(),
             "只清理 backups/skills，别的资产备份不能碰"
         );
+    }
+
+    #[test]
+    fn copy_dir_skips_node_modules_and_gitignored_artifacts() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("skill");
+        let target = dir.path().join("copy");
+        std::fs::create_dir_all(source.join("workbench/node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(source.join("workbench/dist")).unwrap();
+        std::fs::write(source.join("SKILL.md"), "# demo\n").unwrap();
+        std::fs::write(source.join("workbench/package.json"), "{}\n").unwrap();
+        std::fs::write(source.join("workbench/.gitignore"), "dist/\n").unwrap();
+        std::fs::write(source.join("workbench/src.ts"), "src").unwrap();
+        std::fs::write(source.join("workbench/node_modules/pkg/index.js"), "dep").unwrap();
+        std::fs::write(source.join("workbench/dist/bundle.js"), "built").unwrap();
+
+        copy_dir(&source, &target).unwrap();
+        assert!(target.join("SKILL.md").is_file());
+        assert!(target.join("workbench/package.json").is_file());
+        assert!(target.join("workbench/src.ts").is_file());
+        assert!(!target.join("workbench/node_modules").exists());
+        assert!(!target.join("workbench/dist").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_dir_skips_junctions_without_following_them() {
+        let dir = tempdir().unwrap();
+        let external = dir.path().join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("secret.txt"), "外").unwrap();
+        let source = dir.path().join("skill");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "# demo\n").unwrap();
+        let link = source.join("workbench");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy().replace('/', "\\"),
+                &external.to_string_lossy().replace('/', "\\"),
+            ])
+            .output()
+            .unwrap();
+        if !status.status.success() {
+            return;
+        }
+
+        let target = dir.path().join("copy");
+        copy_dir(&source, &target).unwrap();
+        assert!(target.join("SKILL.md").is_file());
+        assert!(!target.join("workbench").exists());
+        assert!(!target.join("workbench/secret.txt").exists());
     }
 
     #[test]

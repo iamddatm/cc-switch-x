@@ -16,7 +16,6 @@ use crate::net::archive::{extract_archive, ArchiveLimits};
 use crate::services::git_sync;
 use crate::store::atomic::write_atomic;
 use crate::store::Store;
-use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -624,21 +623,8 @@ fn walk_skill_files(
     skill_dirs.sort();
 
     for skill_dir in skill_dirs {
-        let mut builder = WalkBuilder::new(&skill_dir);
-        builder
-            // 隐藏文件属于真源（如 .meta.json），不能按隐藏文件规则跳过。
-            .hidden(false)
-            // 只看技能目录自身的 ignore 文件，不借用 store 根的规则。
-            .parents(false)
-            // 只认技能作者维护的 .gitignore，不引入通用 .ignore 约定。
-            .ignore(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(false)
-            // 技能目录通常没有 .git，仍要按 .gitignore 过滤。
-            .require_git(false)
-            .follow_links(false)
-            .filter_entry(|entry| !skip_skill_entry(entry.path()));
+        // 与复制/哈希共用同一份「跨机可移植」口径；隐藏文件属于真源（如 .meta.json），不能跳过。
+        let builder = crate::store::skill_tree::skill_walker(&skill_dir, false);
         let mut collected = Vec::new();
         for entry in builder.build().flatten() {
             let Some(file_type) = entry.file_type() else {
@@ -668,24 +654,6 @@ fn walk_skill_files(
         out.extend(collected);
     }
     Ok(())
-}
-
-/// 技能目录里任何技能都不该分发的通用垃圾。
-/// `node_modules` 只在旁边有 `package.json` 时跳过：能重装才算生成物，
-/// 否则可能是技能有意随包提交的依赖。
-fn skip_skill_entry(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    if name == ".git" || name == "__pycache__" {
-        return true;
-    }
-    if name == "node_modules" {
-        return path
-            .parent()
-            .is_some_and(|parent| parent.join("package.json").is_file());
-    }
-    matches!(name, ".DS_Store" | "Thumbs.db") || name.ends_with(".pyc")
 }
 
 fn walk_files(

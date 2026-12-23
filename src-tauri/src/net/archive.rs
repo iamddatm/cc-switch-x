@@ -270,7 +270,8 @@ fn relative_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// 对目录内容做确定性哈希：跳过点开头条目与符号链接，按相对路径排序。
+/// 对目录内容做确定性哈希：跳过点开头条目、链接与`.gitignore` 覆盖的生成物，
+/// 按相对路径排序；与复制/备份共用「跨机可移植」口径。
 pub fn compute_dir_hash(dir: &Path) -> Result<String, AppError> {
     if !dir.is_dir() {
         return Err(AppError::Source(format!(
@@ -278,8 +279,23 @@ pub fn compute_dir_hash(dir: &Path) -> Result<String, AppError> {
             dir.display()
         )));
     }
+    let walker = crate::store::skill_tree::skill_walker(dir, true);
     let mut files = Vec::new();
-    collect_files(dir, dir, 0, &mut files)?;
+    for entry in walker.build() {
+        let entry = entry.map_err(|error| AppError::Source(format!("读取目录失败：{error}")))?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path().to_path_buf();
+        let relative = path.strip_prefix(dir).unwrap_or(&path);
+        files.push((relative_string(relative), path));
+    }
     files.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut hasher = Sha256::new();
@@ -291,39 +307,6 @@ pub fn compute_dir_hash(dir: &Path) -> Result<String, AppError> {
         hasher.update(b"\0");
     }
     Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn collect_files(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<(), AppError> {
-    if depth >= 32 {
-        return Err(AppError::Source(format!(
-            "目录层级过深，拒绝计算哈希：{}",
-            dir.display()
-        )));
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            collect_files(root, &entry.path(), depth + 1, out)?;
-        } else if file_type.is_file() {
-            let path = entry.path();
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            out.push((relative_string(relative), path));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -363,6 +346,26 @@ mod tests {
 
         fs::write(skill.join("references/note.md"), "changed\n").unwrap();
         assert_ne!(first, compute_dir_hash(&skill).unwrap());
+    }
+
+    #[test]
+    fn hash_skips_dependencies_artifacts_and_gitignored_entries() {
+        let dir = tempdir().unwrap();
+        let skill = dir.path().join("demo");
+        fs::create_dir_all(skill.join("workbench/node_modules/pkg")).unwrap();
+        fs::create_dir_all(skill.join("workbench/dist")).unwrap();
+        fs::write(skill.join("SKILL.md"), "v1\n").unwrap();
+        fs::write(skill.join("workbench/package.json"), "{}\n").unwrap();
+        fs::write(skill.join("workbench/.gitignore"), "dist/\n").unwrap();
+        fs::write(skill.join("workbench/src.ts"), "src").unwrap();
+        let before = compute_dir_hash(&skill).unwrap();
+
+        fs::write(skill.join("workbench/node_modules/pkg/index.js"), "dep").unwrap();
+        fs::write(skill.join("workbench/dist/bundle.js"), "built").unwrap();
+        assert_eq!(before, compute_dir_hash(&skill).unwrap());
+
+        fs::write(skill.join("workbench/src.ts"), "changed").unwrap();
+        assert_ne!(before, compute_dir_hash(&skill).unwrap());
     }
 
     #[test]

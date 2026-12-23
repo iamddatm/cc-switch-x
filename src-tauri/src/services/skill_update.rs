@@ -1046,7 +1046,7 @@ fn update_one(
     let mut backup: Option<PathBuf> = None;
     // 写入流水线：复制上游 → 落来源（只有中央库有 meta）→ 先备份 → 原子换目录 → 回写来源。
     // 顺序不能调：备份必须在换目录之前成功，失败时 replace_dir 自己把旧目录放回去。
-    let result = (|| -> Result<(), AppError> {
+    let result = (|| -> Result<Option<PathBuf>, AppError> {
         copy_dir(&source, &prepared)?;
         if let Some(meta) = target
             .provenance
@@ -1055,20 +1055,26 @@ fn update_one(
             write_meta(&prepared, &meta)?;
         }
         backup = sink.dest().backup(&target.id)?;
-        replace_dir(&target.dir, &prepared, &staging)?;
+        let evacuation_root = sink.dest().local_evacuation_root(&target.id)?;
+        let evacuated = replace_dir(&target.dir, &prepared, &staging, Some(&evacuation_root))?;
         sink.after_update(target, branch, &matched.relative_path, &remote_hash);
-        Ok(())
+        Ok(evacuated)
     })();
     let released = crate::store::take_released_apps();
 
     match result {
-        Ok(()) => {
+        Ok(evacuated) => {
             let mut warnings = sink.dest().after_write(&target.id);
             if !released.is_empty() {
                 warnings.push(format!(
                     "已自动结束占用文件的程序：{}",
                     released.join("、")
                 ));
+            }
+            if let Some(warning) =
+                crate::services::skill_source::evacuation_warning(evacuated.as_deref())
+            {
+                warnings.push(warning);
             }
             let _ = fs::remove_dir_all(&staging);
             SkillUpdateOutcome {
@@ -1221,6 +1227,79 @@ mod tests {
 
         let second = update(store_sink(&store, &home), &fetcher, &["demo".to_string()]).unwrap();
         assert_eq!(second.outcomes[0].status, "upToDate");
+    }
+
+    #[test]
+    fn update_evacuates_local_workbench_instead_of_failing() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path().join("store")).unwrap();
+        let home = dir.path().join("home");
+        seed_skill(&store, "v1");
+        let installed = store.asset_dir(AssetType::Skill).join("demo");
+        let workbench = installed.join("workbench");
+        fs::create_dir_all(workbench.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(workbench.join("dist")).unwrap();
+        fs::write(workbench.join("package.json"), "{}\n").unwrap();
+        fs::write(workbench.join(".gitignore"), "node_modules/\ndist/\n").unwrap();
+        fs::write(workbench.join("node_modules/pkg/index.js"), "dep").unwrap();
+        fs::write(workbench.join("dist/bundle.js"), "built").unwrap();
+        #[cfg(windows)]
+        let external = {
+            let external = dir.path().join("external");
+            fs::create_dir_all(&external).unwrap();
+            fs::write(external.join("keep.txt"), "外部").unwrap();
+            let link = workbench.join("proj");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy().replace('/', "\\"),
+                    &external.to_string_lossy().replace('/', "\\"),
+                ])
+                .output()
+                .unwrap();
+            status.status.success().then_some(external)
+        };
+
+        let fetcher = FakeFetcher::new(remote_fixture(&dir.path().join("remote"), "v2"));
+        let report = update(store_sink(&store, &home), &fetcher, &["demo".to_string()]).unwrap();
+        let outcome = &report.outcomes[0];
+        assert_eq!(outcome.status, "updated", "{:?}", outcome.error);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("本地工作目录迁出到")),
+            "应当提示迁出落点：{:?}",
+            outcome.warnings
+        );
+        assert!(fs::read_to_string(installed.join("SKILL.md"))
+            .unwrap()
+            .contains("v2"));
+        assert!(!workbench.join("node_modules").exists());
+        assert!(!workbench.join("dist").exists());
+
+        let backups = dir.path().join("store/backups/skills");
+        let backup = fs::read_dir(&backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(backup.join("workbench/package.json").is_file());
+        assert!(!backup.join("workbench/node_modules").exists());
+        assert!(!backup.join("workbench/dist").exists());
+
+        let evacuations = store.root().join("local/skill-local/skills/demo");
+        let evacuation = fs::read_dir(&evacuations).unwrap().next().unwrap().unwrap().path();
+        assert!(evacuation.join("workbench/node_modules/pkg/index.js").is_file());
+        assert!(evacuation.join("workbench/dist/bundle.js").is_file());
+        #[cfg(windows)]
+        if let Some(external) = external {
+            assert!(crate::adapters::skills::is_link(&evacuation.join("workbench/proj")));
+            assert!(external.join("keep.txt").is_file(), "不能动到链接目标");
+        }
     }
 
     /// 记录同时在跑的下载数：两个仓库都慢 50ms，串行时峰值只会是 1。
